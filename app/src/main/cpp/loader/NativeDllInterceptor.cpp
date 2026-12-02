@@ -24,9 +24,11 @@
 #include "D3D9Probe32.h"
 #include "DirectInput32.h"
 #include "DirectSound32.h"
+#include "XAudio2_32.h"
 #include "SteamEmu32.h"
 #include "GuestSeh.h"
 #include "gfx/GuestOpenGl.h"
+#include "gfx/VkPipelineCacheStore.h"
 #include "cpu/OryonEmitterBackend.h"
 #include "cpu/OryonSiliconScheduler.h"
 #include "gfx/DirectVulkanBridge.h"
@@ -63,6 +65,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <optional>
+#include <string>
 #include <cwchar>
 #include <cwctype>
 #include <sys/statvfs.h>
@@ -254,11 +258,25 @@ std::string findTrampolineName(uintptr_t addr) {
     return {};
 }
 
+static uint64_t monoMs() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000u + static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+}
+
 struct WinEventObj {
+    // Historial de señales para diagnóstico de bloqueos (escrituras relajadas).
+    std::atomic<int> lastSetTid{0};
+    std::atomic<uint64_t> lastSetMs{0};
+    std::atomic<uint32_t> setCount{0}, pulseCount{0}, resetCount{0};
+    std::atomic<int> lastResetTid{0};
     bool manualReset{false};
     std::atomic<bool> signaled{false};
     std::mutex mtx;
     std::condition_variable cv;
+    int waiters{0};          // hilos dentro de WaitForSingleObject sobre este evento (protegido por mtx)
+    uint64_t pulseGen{0};    // PulseEvent: generación; libera a los que esperaban antes del pulso
+    int pulseTokens{0};      // PulseEvent en auto-reset: solo un esperador se libera
 };
 static std::mutex s_eventMutex;
 static std::unordered_map<uintptr_t, std::shared_ptr<WinEventObj>> s_events;
@@ -370,6 +388,9 @@ static std::mutex s_viewMutex;
 static std::unordered_map<uintptr_t, WinMapViewObj> s_mapViews;
 
 struct WinSemaphoreObj {
+    std::atomic<int> lastRelTid{0};
+    std::atomic<uint64_t> lastRelMs{0};
+    std::atomic<uint32_t> relCount{0};
     std::mutex mtx;
     std::condition_variable cv;
     int32_t count{0};
@@ -2002,6 +2023,13 @@ void* resolveRegistryExport(const std::string& funcName) {
 
 }  // namespace
 
+// Declaraciones adelantadas para la lista rápida de init() (definidas más abajo).
+static int32_t hp_lstrlenW(const char16_t* s);
+static int32_t hp_lstrlenA(const char* s);
+static int32_t hp_GetClipCursor(void* lpRect);
+// Definida en OryonEmitterBackend.cpp: rápida solo en la ruta de 32 bits (más de 4 argumentos).
+void hpRegisterFastNative32Only(uintptr_t fn, bool blocking);
+
 void NativeDllInterceptor::init(LoadedPeImage* image) {
     s_activeImage = image;
     // Unreal Engine 3 de 32 bits (<raíz>/Binaries/Win32/juego.exe y <raíz>/Engine/Config): D:\ pasa a ser la
@@ -2111,11 +2139,30 @@ void NativeDllInterceptor::init(LoadedPeImage* image) {
         fast(&win_WaitOnAddress, true);
         fast(&win_SetEvent, false);
         fast(&win_ResetEvent, false);
+        fast(&win_PulseEvent, false);
         fast(&win_ReleaseSemaphore, false);
         fast(&win_InterlockedPushEntrySList, false);
         fast(&win_InterlockedPopEntrySList, false);
         fast(&win_GetKeyState, false);
         fast(&win_WaitForSingleObject, true);
+        // Llamadas muy frecuentes en DmC (medidas en gameplay): PeekMessageW 22-30k/s, lstrlenA/MultiByteToWideChar
+        // ~22k/s, lstrlenW/WideCharToMultiByte ~16k/s, GetFocus/GetForegroundWindow/GetClipCursor hasta 2,5k/s y
+        // GetTickCount ~500/s. Ninguna llama al invitado, lee el contexto del despachador ni espera a otro hilo.
+        // (WideCharToMultiByte solo lee t_thunkRet en un log de diagnóstico tras setprop w2mlog: dato erróneo, sin riesgo.)
+        fast(&hp_lstrlenA, false);
+        fast(&hp_lstrlenW, false);
+        fast(&win_GetTickCount, false);
+        fast(&win_timeGetTime, false);
+        fast(&win_GetFocus, false);
+        fast(&win_GetForegroundWindow, false);
+        fast(&win_GetActiveWindow, false);
+        fast(&hp_GetClipCursor, false);
+        fast(&win_GetAsyncKeyState, false);
+        // Más de 4 argumentos: la ruta rápida de 64 bits solo pasa 4 registros, así que van solo en la de 32 bits
+        // (hasta 8 palabras stdcall; el filtro fast32Slots descarta lo que no cumpla).
+        hpRegisterFastNative32Only(reinterpret_cast<uintptr_t>(&win_PeekMessageW), false);
+        hpRegisterFastNative32Only(reinterpret_cast<uintptr_t>(&win_MultiByteToWideChar), false);
+        hpRegisterFastNative32Only(reinterpret_cast<uintptr_t>(&win_WideCharToMultiByte), false);
         // 32 bits: la IAT guarda alias bajos; solo se aceptan stdcall con aridad conocida y sin argumentos de 64 bits.
         OryonEmitterBackend::fast32Host.store([](uintptr_t a) -> uintptr_t {
             return w32alias::isAlias(a) ? w32alias::hostFor(a) : 0;
@@ -2140,6 +2187,7 @@ void NativeDllInterceptor::init(LoadedPeImage* image) {
     }
     if (image) {
         prof::startIfRequested(image->gameDir + "/_HyperPlaySaves");  // setprop debug.hyperplay.prof <s>
+        ::hyperplay::gfx::pipecache::setDirectory(image->gameDir + "/_HyperPlaySaves/hypercache");
         NativeSteamStub::init(image->gameDir);
     }
     resetTelemetry();
@@ -2365,10 +2413,48 @@ struct ThunkInFlight {
 static std::mutex s_inFlightMutex;
 static std::unordered_map<int, ThunkInFlight*> s_inFlight;
 
-static uint64_t monoMs() {
-    timespec ts{};
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return static_cast<uint64_t>(ts.tv_sec) * 1000u + static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
+// Espera bloqueante en curso por hilo (WaitForSingleObject/WaitForMultipleObjects por la vía rápida).
+struct WaitSlot {
+    std::atomic<uintptr_t> handle{0};   // 0 = no espera
+    std::atomic<uint32_t> timeout{0};
+    std::atomic<uint32_t> count{0};     // 1 = WFSO; n = WFMO
+    std::atomic<uint64_t> since{0};
+};
+static std::mutex s_waitSlotMutex;
+static std::unordered_map<int, WaitSlot*> s_waitSlots;
+static WaitSlot& myWaitSlot() {
+    thread_local WaitSlot* t = [] {
+        auto* s = new WaitSlot();
+        std::lock_guard<std::mutex> lk(s_waitSlotMutex);
+        s_waitSlots[static_cast<int>(gettid())] = s;
+        return s;
+    }();
+    return *t;
+}
+struct WaitScope {
+    WaitSlot& s;
+    WaitScope(uintptr_t h, uint32_t ms, uint32_t n) : s(myWaitSlot()) {
+        s.timeout.store(ms, std::memory_order_relaxed); s.count.store(n, std::memory_order_relaxed);
+        s.since.store(monoMs(), std::memory_order_relaxed); s.handle.store(h, std::memory_order_release);
+    }
+    ~WaitScope() { s.handle.store(0, std::memory_order_release); }
+};
+static std::string describeWaitHandle(uintptr_t h);
+// Registra la espera en curso de un hilo (si la hay) con el estado del objeto.
+static void logWaitSlot(int tid, uint64_t now) {
+    WaitSlot* ws = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(s_waitSlotMutex);
+        auto it = s_waitSlots.find(tid);
+        if (it != s_waitSlots.end()) ws = it->second;
+    }
+    if (ws == nullptr) return;
+    const uintptr_t h = ws->handle.load(std::memory_order_acquire);
+    if (h == 0) return;
+    LOGW("[Espera] tid=%d h=0x%llx n=%u timeout=%u lleva %llums: %s", tid, static_cast<unsigned long long>(h),
+         ws->count.load(std::memory_order_relaxed), ws->timeout.load(std::memory_order_relaxed),
+         static_cast<unsigned long long>(now - ws->since.load(std::memory_order_relaxed)),
+         describeWaitHandle(h).c_str());
 }
 
 // Perfil de esperas en tiempo real (`setprop debug.hyperplay.waitprof <s>`): cada 1 ms anota en
@@ -2657,6 +2743,7 @@ static void startStallWatchdog() {
                         if (b == nullptr) continue;
                         LOGW("[Volcado] tid=%d estado=%d RIP=0x%llx", tid, b->runState(),
                              static_cast<unsigned long long>(b->context().rip));
+                        logWaitSlot(tid, monoMs());
                         char tag[40];
                         std::snprintf(tag, sizeof(tag), "[Volcado] tid=%d", tid);
                         b->logGuestStackChain(tag);
@@ -2688,6 +2775,7 @@ static void startStallWatchdog() {
                                  tid, static_cast<unsigned long long>(now - since), b->runState(), b->suspendCount(),
                                  static_cast<unsigned long long>(b->context().rip));
                         }
+                        logWaitSlot(tid, now);
                         continue;
                     }
                     if (since == 0 || now - since < 5000) continue;
@@ -2816,7 +2904,7 @@ static bool stub32Arity(const std::string& fn, uint32_t& slots, uint32_t& ret) {
     constexpr uint32_t kInvalid = 0xFFFFFFFFu, kFail = 0x80004005u;
     static const std::unordered_map<std::string, E> s_table = {
         // KERNEL32
-        {"SetConsoleTitleW", {1, 1}}, {"SetConsoleTitleA", {1, 1}}, {"PulseEvent", {1, 1}}, {"TerminateThread", {2, 1}},
+        {"SetConsoleTitleW", {1, 1}}, {"SetConsoleTitleA", {1, 1}}, {"TerminateThread", {2, 1}},
         {"CreateProcessW", {10, 0}}, {"CreateProcessA", {10, 0}}, {"SetDllDirectoryW", {1, 1}}, {"SetDllDirectoryA", {1, 1}},
         {"ReadDirectoryChangesW", {8, 0}}, {"GetTempFileNameW", {4, 0}}, {"GetTempFileNameA", {4, 0}},
         {"SetProcessAffinityMask", {2, 1}}, {"FindFirstFileA", {2, kInvalid}}, {"FindNextFileA", {2, 0}},
@@ -5654,6 +5742,7 @@ void* NativeDllInterceptor::resolveNativeSymbol(const std::string& dllName, cons
         else if (funcName == "CancelWaitableTimer") result = w32arity::hpFn(&win_CancelWaitableTimer);
         else if (funcName == "SetEvent") result = w32arity::hpFn(&win_SetEvent);
         else if (funcName == "ResetEvent") result = w32arity::hpFn(&win_ResetEvent);
+        else if (funcName == "PulseEvent") result = w32arity::hpFn(&win_PulseEvent);
         else if (funcName == "WaitForSingleObject") result = w32arity::hpFn(&win_WaitForSingleObject);
         else if (funcName == "WaitForSingleObjectEx") result = w32arity::hpFn(&win_WaitForSingleObjectEx);
         else if (funcName == "WaitForMultipleObjects") result = w32arity::hpFn(&win_WaitForMultipleObjects);
@@ -7979,6 +8068,9 @@ static void* const kHModSteamApi = reinterpret_cast<void*>(0x7FFF0010);
 static void* const kHModMfplat   = reinterpret_cast<void*>(0x7FFF0011);  // mfplat/mfreadwrite/mf
 static void* const kHModOpenGl   = reinterpret_cast<void*>(0x7FFF0012);  // opengl32 (EGL/GLES)
 static void* const kHModGdi32    = reinterpret_cast<void*>(0x7FFF0013);
+// dsound.dll por LoadLibrary (32 bits): Bink (binkw32 BinkOpenDirectSound(NULL)) hace
+// LoadLibraryA("DSOUND.DLL") + GetProcAddress("DirectSoundCreate"); sin esto los vídeos de DmC iban mudos.
+static void* const kHModDsound   = reinterpret_cast<void*>(0x7FFF0014);
 
 // opengl32.dll de HyperPlay (gfx/GuestOpenGl.h): registro de trampolines y lectura de XMM.
 static void ensureGuestGl() {
@@ -8082,6 +8174,8 @@ static void* resolveModuleHandle(std::string name) {
     if (lowerBase == "d3d11" || lowerBase == "d3d11.dll") return kHModD3D11;
     if (lowerBase == "dxgi" || lowerBase == "dxgi.dll") return kHModDxgi;
     if (lowerBase == "winmm" || lowerBase == "winmm.dll") return kHModWinmm;
+    if ((lowerBase == "dsound" || lowerBase == "dsound.dll") && s_activeImage != nullptr && s_activeImage->is32Bit)
+        return kHModDsound;
     if (lowerBase == "bcrypt" || lowerBase == "bcrypt.dll") return kHModBcrypt;
     if (lowerBase == "cryptbase" || lowerBase == "cryptbase.dll") return kHModCryptbase;
     if (lowerBase == "shlwapi" || lowerBase == "shlwapi.dll") return kHModShlwapi;
@@ -8256,6 +8350,33 @@ uint8_t hp_alIsExtensionPresent(const char* name) {
     const uint64_t args[1] = {reinterpret_cast<uint64_t>(name)};
     return static_cast<uint8_t>(sehimpl::callGuest(real, args, 1));
 }
+
+std::atomic<uint64_t> s_alBufferDataReal{0};
+std::atomic<int> s_alDumpLeft{0};
+// void alBufferData(ALuint buffer, ALenum format, const ALvoid* data, ALsizei size, ALsizei freq): registro
+// [formato u32][frecuencia u32][tamaño u32][datos] por llamada y después la función real de OpenAL Soft.
+void hp_alBufferData(uint32_t buffer, int32_t format, const void* data, int32_t size, int32_t freq) {
+    if (s_alDumpLeft.fetch_sub(1) > 0 && data != nullptr && size > 0) {
+        static std::mutex s_mu;
+        static FILE* s_f = nullptr;
+        std::lock_guard<std::mutex> lk(s_mu);
+        if (s_f == nullptr && s_activeImage != nullptr)
+            s_f = std::fopen((s_activeImage->gameDir + "/_HyperPlaySaves/aldump.bin").c_str(), "wb");
+        if (s_f != nullptr) {
+            const uint32_t hdr[3] = {static_cast<uint32_t>(format), static_cast<uint32_t>(freq),
+                                     static_cast<uint32_t>(size)};
+            std::fwrite(hdr, 4, 3, s_f);
+            std::fwrite(data, 1, static_cast<size_t>(size), s_f);
+            std::fflush(s_f);
+        }
+        LOGI("alBufferData(buf=%u, formato=0x%x, %d bytes, %d Hz)", buffer, format, size, freq);
+    }
+    const uint64_t real = s_alBufferDataReal.load();
+    if (real == 0) return;
+    const uint64_t args[5] = {buffer, static_cast<uint32_t>(format), reinterpret_cast<uint64_t>(data),
+                              static_cast<uint32_t>(size), static_cast<uint32_t>(freq)};
+    sehimpl::callGuest(real, args, 5);
+}
 }  // namespace
 
 void* NativeDllInterceptor::win_GetProcAddress(void* hModule, const char* lpProcName) {
@@ -8336,6 +8457,20 @@ void* NativeDllInterceptor::win_GetProcAddressCore(void* hModule, const char* lp
                         return w;
                     }
                 }
+                // Diagnóstico: setprop debug.hyperplay.aldump N -> vuelca los N primeros alBufferData (el audio
+                // ya decodificado que el juego entrega a OpenAL) en _HyperPlaySaves/aldump.bin.
+                if (p != nullptr && !byOrdinal && std::strcmp(lpProcName, "alBufferData") == 0 &&
+                    lowerAscii(kv.second.hostPath).find("soft_oal") != std::string::npos) {
+                    char v[PROP_VALUE_MAX] = {};
+                    if (__system_property_get("debug.hyperplay.aldump", v) > 0 && std::atoi(v) > 0) {
+                        s_alBufferDataReal = reinterpret_cast<uint64_t>(p);
+                        s_alDumpLeft = std::atoi(v);
+                        void* w = w32arity::hpFn(&hp_alBufferData);
+                        registerTrampolineAddress(w, "soft_oal.dll!alBufferData");
+                        LOGI("OpenAL: alBufferData envuelto (volcado de %d búferes)", s_alDumpLeft.load());
+                        return w;
+                    }
+                }
                 if (p) return p;
                 if (byOrdinal) {
                     win_SetLastError(127);
@@ -8402,6 +8537,7 @@ void* NativeDllInterceptor::win_GetProcAddressCore(void* hModule, const char* lp
     else if (hModule == kHModD3D11) targetDll = "d3d11.dll";
     else if (hModule == kHModDxgi) targetDll = "dxgi.dll";
     else if (hModule == kHModWinmm) targetDll = "winmm.dll";
+    else if (hModule == kHModDsound) targetDll = "dsound.dll";
     else if (hModule == kHModBcrypt) targetDll = "bcrypt.dll";
     else if (hModule == kHModCryptbase) targetDll = "cryptbase.dll";
     else if (hModule == kHModShlwapi) targetDll = "shlwapi.dll";
@@ -8914,6 +9050,9 @@ int32_t NativeDllInterceptor::win_PeekMessageW(void* lpMsg, void*, uint32_t wMsg
                                                uint32_t wRemoveMsg) {
     s_otherCalls.fetch_add(1);
     if (lpMsg == nullptr) return 0;
+    // 32 bits: la cola wndq es de 64 bits (MSG x64 de 48 bytes, WndProc de 64 bits); un MSG32 mide 28 bytes y
+    // escribirlo así desbordaría la pila del juego. Sin mensajes y sin tomar el mutex (llamada de 22-30k/s en DmC).
+    if (s_activeImage != nullptr && s_activeImage->is32Bit) return 0;
     // La ventana principal ya existe (WndProc conocido) y el juego bombea mensajes: está "en primer plano".
     if (wndq::s_wndProc.load() != 0 && s_wndPropSet.load()) wndq::activate();
     wndq::Msg m{};
@@ -10066,6 +10205,10 @@ static std::string buildCommandLine() {
         access((s_activeImage->gameDir + "/../../Engine/Config/BaseEngine.ini").c_str(), F_OK) == 0) {
         char rhi[PROP_VALUE_MAX] = {};
         if (__system_property_get("debug.hyperplay.ue3rhi", rhi) > 0) full += std::string(" -") + rhi;
+        // Arranque rápido: sin los vídeos de logos del inicio (DmC: ~28 s de Capcom/Ninja Theory/UE3/AMD/aviso).
+        // setprop debug.hyperplay.ue3movies 1 los vuelve a mostrar.
+        char mv[PROP_VALUE_MAX] = {};
+        if (__system_property_get("debug.hyperplay.ue3movies", mv) <= 0 || mv[0] != '1') full += " -nostartupmovies";
     }
     LOGI("Línea de comandos del juego: %s", full.c_str());
     return full;
@@ -11088,6 +11231,14 @@ int32_t NativeDllInterceptor::win_CoCreateInstance(const void* rclsid, void* pUn
                               (static_cast<uint32_t>(i[2]) << 16) | (static_cast<uint32_t>(i[3]) << 24);
     // MMDeviceEnumerator: el objeto WASAPI es de 64 bits (vive por encima de 4 GB); un invitado de 32 bits
     // lo truncaba y fallaba. Hasta tener audio de 32 bits: "clase no registrada" (el juego sigue sin audio).
+    // XAudio2 (2.7 / 2.6 / 2.5 / debug) en 32 bits: IXAudio2 sobre AAudio (Bink Video y motores DXSDK).
+    if ((clsData1 == 0x5A508685u || clsData1 == 0xE21A7345u || clsData1 == 0x629CF0DEu || clsData1 == 0x35F9B66Eu) &&
+        s_activeImage != nullptr && s_activeImage->is32Bit) {
+        if (ppv == nullptr) return static_cast<int32_t>(0x80004003);
+        const uint32_t xa = xaudio2_32::create();
+        *reinterpret_cast<uint32_t*>(ppv) = xa;
+        return xa != 0 ? 0 : static_cast<int32_t>(0x8007000E);
+    }
     // DirectSound8 / DirectSound en 32 bits (Wwise cuando no hay XAudio2): IDirectSound8 sobre AAudio.
     if ((clsData1 == 0x3901CC3Fu || clsData1 == 0x47D4D946u) && s_activeImage != nullptr && s_activeImage->is32Bit) {
         if (ppv == nullptr) return static_cast<int32_t>(0x80004003);
@@ -12283,6 +12434,9 @@ int32_t NativeDllInterceptor::win_SetEvent(void* hEvent) {
         if (it != s_events.end()) ev = it->second;
     }
     if (ev) {
+        ev->lastSetTid.store(static_cast<int>(gettid()), std::memory_order_relaxed);
+        ev->lastSetMs.store(monoMs(), std::memory_order_relaxed);
+        ev->setCount.fetch_add(1, std::memory_order_relaxed);
         {
             std::lock_guard<std::mutex> lock(ev->mtx);
             ev->signaled.store(true);
@@ -12307,11 +12461,41 @@ int32_t NativeDllInterceptor::win_ResetEvent(void* hEvent) {
         if (it != s_events.end()) ev = it->second;
     }
     if (ev) {
+        ev->resetCount.fetch_add(1, std::memory_order_relaxed);
+        ev->lastResetTid.store(static_cast<int>(gettid()), std::memory_order_relaxed);
         std::lock_guard<std::mutex> lock(ev->mtx);
         ev->signaled.store(false);
         return 1;
     }
     return 0;
+}
+
+// PulseEvent: libera a los esperadores actuales (todos si es manual; uno si es auto-reset) y deja el evento
+// no señalizado. Unreal Engine 3 (FEventWin::Pulse) lo usa; como stub vacío dejaba hilos esperando para siempre.
+int32_t NativeDllInterceptor::win_PulseEvent(void* hEvent) {
+    s_kernel32Calls.fetch_add(1);
+    const uintptr_t handle = reinterpret_cast<uintptr_t>(hEvent);
+    noteSignaler(handle);
+    std::shared_ptr<WinEventObj> ev;
+    {
+        std::lock_guard<std::mutex> lk(s_eventMutex);
+        auto it = s_events.find(handle);
+        if (it != s_events.end()) ev = it->second;
+    }
+    if (!ev) { win_SetLastError(6); return 0; }
+    ev->lastSetTid.store(static_cast<int>(gettid()), std::memory_order_relaxed);
+    ev->lastSetMs.store(monoMs(), std::memory_order_relaxed);
+    ev->pulseCount.fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lock(ev->mtx);
+        if (ev->waiters > 0) {
+            ++ev->pulseGen;
+            if (!ev->manualReset) ev->pulseTokens = 1;
+        }
+        ev->signaled.store(false);
+    }
+    ev->cv.notify_all();
+    return 1;
 }
 
 void* NativeDllInterceptor::win_CreateSemaphoreW(void*, int32_t lInitialCount, int32_t lMaximumCount, const wchar_t*) {
@@ -12365,6 +12549,9 @@ int32_t NativeDllInterceptor::win_ReleaseSemaphore(void* hSemaphore, int32_t lRe
         win_SetLastError(298); // ERROR_TOO_MANY_POSTS
         return 0;
     }
+    sem->lastRelTid.store(static_cast<int>(gettid()), std::memory_order_relaxed);
+    sem->lastRelMs.store(monoMs(), std::memory_order_relaxed);
+    sem->relCount.fetch_add(1, std::memory_order_relaxed);
     sem->count += lReleaseCount;
     if (lReleaseCount == 1) {
         sem->cv.notify_one();
@@ -12417,6 +12604,9 @@ int32_t NativeDllInterceptor::win_ReleaseMutex(void* hMutex) {
     std::unique_lock<std::mutex> lock(sem->mtx);
     if (sem->ownerTid != static_cast<int>(gettid())) { win_SetLastError(288); return 0; }  // ERROR_NOT_OWNER
     if (--sem->recursion > 0) return 1;
+    sem->lastRelTid.store(static_cast<int>(gettid()), std::memory_order_relaxed);
+    sem->lastRelMs.store(monoMs(), std::memory_order_relaxed);
+    sem->relCount.fetch_add(1, std::memory_order_relaxed);
     sem->ownerTid = 0;
     sem->count = 1;
     sem->cv.notify_one();
@@ -12447,18 +12637,32 @@ uint32_t NativeDllInterceptor::win_WaitForSingleObject(void* hHandle, uint32_t d
             return 0; // WAIT_OBJECT_0
         }
         if (dwMilliseconds == 0) return 0x102; // WAIT_TIMEOUT
-        auto pred = [&]() -> bool { return ev->signaled.load(); };
-        bool ok = false;
-        if (dwMilliseconds == 0xFFFFFFFF) {
-            ev->cv.wait(lock, pred);
-            ok = true;
-        } else {
-            ok = ev->cv.wait_for(lock, std::chrono::milliseconds(dwMilliseconds), pred);
+        ++ev->waiters;
+        const uint64_t myGen = ev->pulseGen;
+        bool pulsed = false;
+        auto pred = [&]() -> bool {
+            if (ev->signaled.load()) return true;
+            if (ev->pulseGen != myGen && (ev->manualReset || ev->pulseTokens > 0)) { pulsed = true; return true; }
+            return false;
+        };
+        bool ok = true;
+        {
+            WaitScope ws(handle, dwMilliseconds, 1);
+            if (dwMilliseconds == 0xFFFFFFFF) ev->cv.wait(lock, pred);
+            else ok = ev->cv.wait_for(lock, std::chrono::milliseconds(dwMilliseconds), pred);
         }
+        --ev->waiters;
         if (ok && ev->signaled.load()) {
             if (!ev->manualReset) ev->signaled.store(false);
+            if (ev->waiters == 0) ev->pulseTokens = 0;
             return 0; // WAIT_OBJECT_0
         }
+        if (ok && pulsed) {
+            if (!ev->manualReset && ev->pulseTokens > 0) --ev->pulseTokens;
+            if (ev->waiters == 0) ev->pulseTokens = 0;
+            return 0; // WAIT_OBJECT_0
+        }
+        if (ev->waiters == 0) ev->pulseTokens = 0;
         return 0x102; // WAIT_TIMEOUT
     }
 
@@ -12477,6 +12681,7 @@ uint32_t NativeDllInterceptor::win_WaitForSingleObject(void* hHandle, uint32_t d
             return 0; // WAIT_OBJECT_0
         }
         if (dwMilliseconds == 0) return 0x102; // WAIT_TIMEOUT
+        WaitScope ws(handle, dwMilliseconds, 1);
         if (dwMilliseconds == 0xFFFFFFFF) {
             sem->cv.wait(lock, [&]() { return sem->available(tid); });
             sem->take(tid);
@@ -12500,6 +12705,7 @@ uint32_t NativeDllInterceptor::win_WaitForSingleObject(void* hHandle, uint32_t d
         std::unique_lock<std::mutex> lock(thr->mtx);
         if (thr->finished.load()) return 0; // WAIT_OBJECT_0
         if (dwMilliseconds == 0) return 0x102; // WAIT_TIMEOUT
+        WaitScope ws(handle, dwMilliseconds, 1);
         if (dwMilliseconds == 0xFFFFFFFF) {
             thr->cv.wait(lock, [&]() { return thr->finished.load(); });
             return 0; // WAIT_OBJECT_0
@@ -12566,6 +12772,9 @@ uint32_t NativeDllInterceptor::win_WaitForMultipleObjects(uint32_t nCount, void*
         return false;
     };
 
+    // Registro de la espera en curso para el vigilante (solo si puede bloquear).
+    std::optional<WaitScope> waitScope;
+    if (dwMilliseconds != 0) waitScope.emplace(reinterpret_cast<uintptr_t>(lpHandles[0]), dwMilliseconds, nCount);
     uint32_t waitedMs = 0;
     while (true) {
         if (!bWaitAll) {
@@ -12615,6 +12824,32 @@ uint32_t NativeDllInterceptor::win_WaitForMultipleObjects(uint32_t nCount, void*
         usleep(500);
         waitedMs += 1;
     }
+}
+
+// Diagnóstico: describe el objeto de espera (tipo, estado e historial de señales). Lee campos sin su mutex.
+static std::string describeWaitHandle(uintptr_t h) {
+    const uint64_t now = monoMs();
+    char b[256];
+    { std::lock_guard<std::mutex> lk(s_eventMutex);
+      auto it = s_events.find(h);
+      if (it != s_events.end()) { auto& e = *it->second;
+        std::snprintf(b, sizeof(b), "evento %s señal=%d esperan=%d sets=%u pulsos=%u resets=%u ultSet=tid%d hace %llums ultReset=tid%d",
+            e.manualReset ? "manual" : "auto", e.signaled.load() ? 1 : 0, e.waiters, e.setCount.load(), e.pulseCount.load(), e.resetCount.load(),
+            e.lastSetTid.load(), (unsigned long long)(e.lastSetMs.load() ? now - e.lastSetMs.load() : 0), e.lastResetTid.load());
+        return b; } }
+    { std::lock_guard<std::mutex> lk(s_semMutex);
+      auto it = s_semaphores.find(h);
+      if (it != s_semaphores.end()) { auto& s = *it->second;
+        std::snprintf(b, sizeof(b), "%s cuenta=%d max=%d dueño=tid%d rec=%d liberaciones=%u ultRel=tid%d hace %llums",
+            s.isMutex ? "mutex" : "semáforo", s.count, s.maxCount, s.ownerTid, s.recursion, s.relCount.load(), s.lastRelTid.load(),
+            (unsigned long long)(s.lastRelMs.load() ? now - s.lastRelMs.load() : 0));
+        return b; } }
+    { std::lock_guard<std::mutex> lk(s_threadMutex);
+      auto it = s_threads.find(h);
+      if (it != s_threads.end()) {
+        std::snprintf(b, sizeof(b), "hilo tid%d terminado=%d", it->second->tid.load(), it->second->finished.load() ? 1 : 0);
+        return b; } }
+    return "desconocido";
 }
 
 uint32_t NativeDllInterceptor::win_WaitForMultipleObjectsEx(uint32_t nCount, void* const* lpHandles,

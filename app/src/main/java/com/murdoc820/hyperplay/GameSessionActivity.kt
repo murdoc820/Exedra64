@@ -186,9 +186,10 @@ class GameSessionActivity : ComponentActivity() {
         sounds = ConsoleUiSoundEngine(this)
         // Por defecto vibra el teléfono si el mando no tiene motores (mandos tipo GameSir enganchados
         // al móvil, la mayoría de mandos Bluetooth HID): se puede apagar en el Quick Menu.
-        state.phoneRumble = prefs.getBoolean(PREFS_PHONE_RUMBLE, true)
-        padBridge = XInputPadBridge(this, XInputPadNative, AndroidRumbleOutput(this) { state.phoneRumble })
-        padBridge.phoneRumbleFallback = state.phoneRumble
+        state.rumbleEnabled = prefs.getBoolean(PREFS_RUMBLE, true)
+        padBridge = XInputPadBridge(this, XInputPadNative,
+            AndroidRumbleOutput(this) { padBridge.rumbleEnabled && !padBridge.anyPadConnected() })
+        padBridge.rumbleEnabled = state.rumbleEnabled
         controller = ControllerManager(this, NoInputSink, controllerListener)
         touchController = ControllerManager(null, padTouchSink, touchControllerListener)
 
@@ -494,7 +495,7 @@ class GameSessionActivity : ComponentActivity() {
             QuickMenuItem.UPSCALER -> changeUpscaler(1)
             QuickMenuItem.FSR_UPSCALE -> toggleFsrUpscale()
             QuickMenuItem.OVERLAY -> changePerfMode(1)
-            QuickMenuItem.PHONE_RUMBLE -> togglePhoneRumble()
+            QuickMenuItem.RUMBLE -> toggleRumble()
             QuickMenuItem.QUICK_EXIT -> {
                 sounds.back()
                 finish()  // onDestroy lo deja congelado en memoria (Quick Resume)
@@ -529,11 +530,11 @@ class GameSessionActivity : ComponentActivity() {
         sounds.confirm()
     }
 
-    private fun togglePhoneRumble() {
-        val next = !state.phoneRumble
-        state.phoneRumble = next
-        padBridge.phoneRumbleFallback = next
-        prefs.edit { putBoolean(PREFS_PHONE_RUMBLE, next) }
+    private fun toggleRumble() {
+        val next = !state.rumbleEnabled
+        state.rumbleEnabled = next
+        padBridge.rumbleEnabled = next
+        prefs.edit { putBoolean(PREFS_RUMBLE, next) }
         sounds.navigate()
     }
 
@@ -595,6 +596,9 @@ class GameSessionActivity : ComponentActivity() {
         applyDisplayModeForTarget(FrameGenLogic.panelHz(d, state.frameGen))
         if (d.throttled != prev.throttled) {
             Log.i(TAG, "protección térmica ${if (d.throttled) "ACTIVA" else "desactivada"}: tope ${d.effectiveFps}")
+            if (d.throttled && state.phase == SessionPhase.RUNNING) {
+                state.thermalBanner = getString(R.string.thermal_banner_active, d.effectiveFps)
+            }
         }
     }
 
@@ -687,7 +691,7 @@ class GameSessionActivity : ComponentActivity() {
             QuickMenuItem.UPSCALER -> changeUpscaler(step)
             QuickMenuItem.FSR_UPSCALE -> toggleFsrUpscale()
             QuickMenuItem.OVERLAY -> changePerfMode(step)
-            QuickMenuItem.PHONE_RUMBLE -> togglePhoneRumble()
+            QuickMenuItem.RUMBLE -> toggleRumble()
             else -> Unit
         }
     }
@@ -871,8 +875,8 @@ class GameSessionActivity : ComponentActivity() {
         const val EXTRA_EXE_PATH = "com.murdoc820.hyperplay.extra.EXE_PATH"
 
         private const val PREFS = "game_session"
-        /** Vibración en el teléfono si el mando no vibra (por defecto no: solo el mando). */
-        private const val PREFS_PHONE_RUMBLE = "pad_phone_rumble"
+        /** Interruptor global de vibración (mando y teléfono; por defecto activado). */
+        private const val PREFS_RUMBLE = "rumble_enabled"
         private const val STARTUP_FPS = 20f
         private const val POLL_MS = 500L
         /** Gobernador térmico: la batería cambia despacio; 2 s basta y apenas cuesta. */

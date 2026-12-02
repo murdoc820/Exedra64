@@ -17,6 +17,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -36,6 +37,9 @@
 namespace hyperplay {
 namespace w32alias {
 uintptr_t lowFor(void* host, const std::string& name);  // NativeDllInterceptor.cpp
+}
+namespace sehimpl {
+uint64_t callGuest(uint64_t fn, const uint64_t* args, size_t argc);  // NativeDllInterceptor.cpp
 }
 
 namespace steamemu32 {
@@ -96,12 +100,12 @@ u32 T3(u32, u32, u32) { return 1; }
 u32 Zs(i64) { return 0; }                   // (CSteamID)
 u32 Zsi(i64, u32) { return 0; }             // (CSteamID, x)
 u32 Zss(i64, i64) { return 0; }             // (CSteamID, CSteamID)
+u32 E1(u32) { return L(""); }
 u32 Ess(i64) { return L(""); }              // const char* (CSteamID)
 u32 Essi(i64, u32) { return L(""); }        // const char* (CSteamID, x)
 i64 Q0() { return 0; }                      // SteamAPICall_t / uint64 sin argumentos
 i64 Q1(u32) { return 0; }
 i64 Q2(u32, u32) { return 0; }
-i64 Q3(u32, u32, u32) { return 0; }
 i64 Qs(i64) { return 0; }
 void* Rid2(void* ret, u32) { return retId(ret, 0); }          // CSteamID f(int)
 void* Rid3(void* ret, i64) { return retId(ret, 0); }          // CSteamID f(CSteamID)
@@ -150,12 +154,97 @@ u32 Utils_ServerTime() { return static_cast<u32>(::time(nullptr)); }
 u32 Utils_Country() { return L("US"); }
 u32 Utils_Battery() { return 255; }  // corriente alterna
 u32 Utils_AppId() { return NativeSteamStub::getAppId(); }
-u32 Utils_IsAPICallCompleted(i64, u32* failed) {
+// --- Cola de SteamAPICall_t para CallResults y polling ---
+struct PendingApiCall {
+    i64 handle;
+    int32_t callbackId;
+    std::vector<uint8_t> payload;
+    bool bIOFailure = false;
+    u32 callbackObj = 0;
+    bool dispatched = false;
+};
+std::mutex g_callMutex;
+std::vector<PendingApiCall> g_apiCalls;
+i64 g_nextApiCall = 1;
+
+i64 queueApiCall(int32_t cbId, const void* data, size_t size, bool ioFailure = false) {
+    std::lock_guard<std::mutex> lk(g_callMutex);
+    // Limpiar entradas ya despachadas si la cola crece demasiado.
+    if (g_apiCalls.size() > 128) {
+        g_apiCalls.erase(
+            std::remove_if(g_apiCalls.begin(), g_apiCalls.end(),
+                           [](const PendingApiCall& c) { return c.dispatched; }),
+            g_apiCalls.end());
+    }
+    const i64 h = g_nextApiCall++;
+    PendingApiCall entry;
+    entry.handle = h;
+    entry.callbackId = cbId;
+    entry.bIOFailure = ioFailure;
+    if (data != nullptr && size > 0) {
+        entry.payload.resize(size);
+        std::memcpy(entry.payload.data(), data, size);
+    }
+    g_apiCalls.push_back(std::move(entry));
+    return h;
+}
+
+uint32_t getThisCallTrampoline() {
+    static std::once_flag once;
+    static uint32_t s_tramp = 0;
+    std::call_once(once, [] {
+        void* mem = lowmem::mmapBelow4G(4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+        if (mem == MAP_FAILED) return;
+        // cdecl(runFn, thisPtr, pvParam, bIOFailure, hCall_lo, hCall_hi) -> thiscall ECX=thisPtr
+        static const uint8_t kCode[] = {
+            0xFF, 0x74, 0x24, 0x18,  // push [esp+0x18] (hCall_hi)
+            0xFF, 0x74, 0x24, 0x18,  // push [esp+0x18] (hCall_lo)
+            0xFF, 0x74, 0x24, 0x18,  // push [esp+0x18] (bIOFailure)
+            0xFF, 0x74, 0x24, 0x18,  // push [esp+0x18] (pvParam)
+            0x8B, 0x4C, 0x24, 0x18,  // mov ecx, [esp+0x18] (thisPtr)
+            0x8B, 0x44, 0x24, 0x14,  // mov eax, [esp+0x14] (runFn)
+            0xFF, 0xD0,              // call eax (thiscall limpia 16 bytes)
+            0xC3,                    // ret
+        };
+        std::memcpy(mem, kCode, sizeof(kCode));
+        __builtin___clear_cache(static_cast<char*>(mem), static_cast<char*>(mem) + sizeof(kCode));
+        s_tramp = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(mem));
+    });
+    return s_tramp;
+}
+
+u32 Utils_IsAPICallCompleted(i64 hCall, u32* failed) {
+    std::lock_guard<std::mutex> lk(g_callMutex);
+    for (const auto& c : g_apiCalls) {
+        if (c.handle == hCall) {
+            if (failed != nullptr) *failed = c.bIOFailure ? 1u : 0u;
+            return 1;
+        }
+    }
     if (failed != nullptr) *failed = 1;
     return 0;
 }
-u32 Utils_GetAPICallFailureReason(i64) { return 0xFFFFFFFFu; }
-u32 Utils_GetAPICallResult(i64, u32, u32, u32, u32* failed) {
+u32 Utils_GetAPICallFailureReason(i64 hCall) {
+    std::lock_guard<std::mutex> lk(g_callMutex);
+    for (const auto& c : g_apiCalls) {
+        if (c.handle == hCall) return c.bIOFailure ? 1u : 0u;
+    }
+    return 0xFFFFFFFFu;
+}
+u32 Utils_GetAPICallResult(i64 hCall, u32 pCallback, u32 cubCallback, u32, u32* failed) {
+    std::lock_guard<std::mutex> lk(g_callMutex);
+    for (auto& c : g_apiCalls) {
+        if (c.handle == hCall) {
+            if (failed != nullptr) *failed = c.bIOFailure ? 1u : 0u;
+            if (pCallback != 0 && cubCallback > 0 && !c.payload.empty()) {
+                const size_t n = std::min(static_cast<size_t>(cubCallback), c.payload.size());
+                std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(pCallback)),
+                            c.payload.data(), n);
+            }
+            c.dispatched = true;
+            return 1;
+        }
+    }
     if (failed != nullptr) *failed = 1;
     return 0;
 }
@@ -203,13 +292,65 @@ u32 Stats_GetUserStat(i64, u32, u32* out) {
     return 0;
 }
 u32 Stats_GetUserAchievementAndTime(i64, u32, u32, u32) { return 0; }
-u32 Stats_LeaderboardName(i64) { return L(""); }
+struct alignas(8) LeaderboardFindResult_t {
+    uint64_t m_hSteamLeaderboard;
+    uint8_t m_bLeaderboardFound;
+    uint8_t pad[7];
+};
+struct alignas(8) LeaderboardScoresDownloaded_t {
+    uint64_t m_hSteamLeaderboard;
+    uint64_t m_hSteamLeaderboardEntries;
+    int32_t m_cEntryCount;
+    uint8_t pad[4];
+};
+struct alignas(8) LeaderboardScoreUploaded_t {
+    uint8_t m_bSuccess;
+    uint8_t pad0[7];
+    uint64_t m_hSteamLeaderboard;
+    int32_t m_nScore;
+    uint8_t m_bScoreChanged;
+    uint8_t pad1[3];
+    int32_t m_nGlobalRankNew;
+    int32_t m_nGlobalRankPrevious;
+};
+struct alignas(8) LeaderboardUGCSet_t {
+    int32_t m_eResult;
+    uint32_t pad;
+    uint64_t m_hSteamLeaderboard;
+};
+
+i64 Stats_FindOrCreateLeaderboard(const char* name, u32, u32) {
+    LeaderboardFindResult_t r{1ull, 1u, {}};
+    LOGI("[Steam32] FindOrCreateLeaderboard(%s) -> hLb=1", key(name).c_str());
+    return queueApiCall(1104, &r, sizeof(r));
+}
+i64 Stats_FindLeaderboard(const char* name) {
+    LeaderboardFindResult_t r{1ull, 1u, {}};
+    LOGI("[Steam32] FindLeaderboard(%s) -> hLb=1", key(name).c_str());
+    return queueApiCall(1104, &r, sizeof(r));
+}
+u32 Stats_LeaderboardName(i64) { return L("leaderboard"); }
+u32 Stats_SortMethod(i64) { return 2; }   // k_ELeaderboardSortMethodDescending
+u32 Stats_DisplayType(i64) { return 1; }  // k_ELeaderboardDisplayTypeNumeric
 u32 Stats_Zq(i64) { return 0; }
-i64 Stats_Download(i64, u32, u32, u32) { return 0; }
-i64 Stats_DownloadForUsers(i64, u32, u32) { return 0; }
+i64 Stats_Download(i64 hLb, u32, u32, u32) {
+    LeaderboardScoresDownloaded_t r{static_cast<uint64_t>(hLb), 1ull, 0, {}};
+    return queueApiCall(1105, &r, sizeof(r));
+}
+i64 Stats_DownloadForUsers(i64 hLb, u32, u32) {
+    LeaderboardScoresDownloaded_t r{static_cast<uint64_t>(hLb), 1ull, 0, {}};
+    return queueApiCall(1105, &r, sizeof(r));
+}
 u32 Stats_GetDownloadedEntry(i64, u32, u32, u32, u32) { return 0; }
-i64 Stats_Upload(i64, u32, u32, u32, u32) { return 0; }
-i64 Stats_AttachUGC(i64, i64) { return 0; }
+i64 Stats_Upload(i64 hLb, u32, u32 score, u32, u32) {
+    LeaderboardScoreUploaded_t r{1u, {}, static_cast<uint64_t>(hLb), static_cast<int32_t>(score), 1u, {}, 1, 0};
+    LOGI("[Steam32] UploadLeaderboardScore(hLb=%lld, score=%d) -> OK", static_cast<long long>(hLb), static_cast<int32_t>(score));
+    return queueApiCall(1106, &r, sizeof(r));
+}
+i64 Stats_AttachUGC(i64 hLb, i64) {
+    LeaderboardUGCSet_t r{1, 0, static_cast<uint64_t>(hLb)};
+    return queueApiCall(1111, &r, sizeof(r));
+}
 u32 Stats_MostAchieved(u32, u32, u32, u32) { return 0xFFFFFFFFu; }
 u32 Stats_NextMostAchieved(u32, u32, u32, u32, u32) { return 0xFFFFFFFFu; }
 
@@ -448,33 +589,35 @@ Iface makeUserStats() {
         w32arity::hpFn(&Z1),                 // 11 GetAchievementIcon
         w32arity::hpFn(&Stats_DisplayAttribute),  // 12 GetAchievementDisplayAttribute
         w32arity::hpFn(&T3),                 // 13 IndicateAchievementProgress
-        w32arity::hpFn(&Qs),                 // 14 RequestUserStats(CSteamID)
-        w32arity::hpFn(&Stats_GetUserStat),  // 15 GetUserStat(float*)
-        w32arity::hpFn(&Stats_GetUserStat),  // 16 GetUserStat(int32*)
-        w32arity::hpFn(&Stats_GetUserStat),  // 17 GetUserAchievement
-        w32arity::hpFn(&Stats_GetUserAchievementAndTime),  // 18
-        w32arity::hpFn(&T1),                 // 19 ResetAllStats
-        w32arity::hpFn(&Q3),                 // 20 FindOrCreateLeaderboard
-        w32arity::hpFn(&Q1),                 // 21 FindLeaderboard
-        w32arity::hpFn(&Stats_LeaderboardName),  // 22 GetLeaderboardName
-        w32arity::hpFn(&Stats_Zq),           // 23 GetLeaderboardEntryCount
-        w32arity::hpFn(&Stats_Zq),           // 24 GetLeaderboardSortMethod
-        w32arity::hpFn(&Stats_Zq),           // 25 GetLeaderboardDisplayType
-        w32arity::hpFn(&Stats_Download),     // 26 DownloadLeaderboardEntries
-        w32arity::hpFn(&Stats_DownloadForUsers),  // 27
-        w32arity::hpFn(&Stats_GetDownloadedEntry),  // 28
-        w32arity::hpFn(&Stats_Upload),       // 29 UploadLeaderboardScore
-        w32arity::hpFn(&Stats_AttachUGC),    // 30 AttachLeaderboardUGC
-        w32arity::hpFn(&Q0),                 // 31 GetNumberOfCurrentPlayers
-        w32arity::hpFn(&Q0),                 // 32 RequestGlobalAchievementPercentages
-        w32arity::hpFn(&Stats_MostAchieved),     // 33
-        w32arity::hpFn(&Stats_NextMostAchieved), // 34
-        w32arity::hpFn(&Z2),                 // 35 GetAchievementAchievedPercent
-        w32arity::hpFn(&Q1),                 // 36 RequestGlobalStats
-        w32arity::hpFn(&Z2),                 // 37 GetGlobalStat(double*)
-        w32arity::hpFn(&Z2),                 // 38 GetGlobalStat(int64*)
-        w32arity::hpFn(&Z3),                 // 39 GetGlobalStatHistory(double*)
-        w32arity::hpFn(&Z3),                 // 40 GetGlobalStatHistory(int64*)
+        w32arity::hpFn(&Z0),                 // 14 GetNumAchievements
+        w32arity::hpFn(&E1),                 // 15 GetAchievementName
+        w32arity::hpFn(&Qs),                 // 16 RequestUserStats(CSteamID)
+        w32arity::hpFn(&Stats_GetUserStat),  // 17 GetUserStat(float*)
+        w32arity::hpFn(&Stats_GetUserStat),  // 18 GetUserStat(int32*)
+        w32arity::hpFn(&Stats_GetUserStat),  // 19 GetUserAchievement
+        w32arity::hpFn(&Stats_GetUserAchievementAndTime),  // 20
+        w32arity::hpFn(&T1),                 // 21 ResetAllStats
+        w32arity::hpFn(&Stats_FindOrCreateLeaderboard),  // 22 FindOrCreateLeaderboard
+        w32arity::hpFn(&Stats_FindLeaderboard),          // 23 FindLeaderboard
+        w32arity::hpFn(&Stats_LeaderboardName),          // 24 GetLeaderboardName
+        w32arity::hpFn(&Stats_Zq),                       // 25 GetLeaderboardEntryCount
+        w32arity::hpFn(&Stats_SortMethod),               // 26 GetLeaderboardSortMethod
+        w32arity::hpFn(&Stats_DisplayType),              // 27 GetLeaderboardDisplayType
+        w32arity::hpFn(&Stats_Download),     // 28 DownloadLeaderboardEntries
+        w32arity::hpFn(&Stats_DownloadForUsers),  // 29
+        w32arity::hpFn(&Stats_GetDownloadedEntry),  // 30
+        w32arity::hpFn(&Stats_Upload),       // 31 UploadLeaderboardScore
+        w32arity::hpFn(&Stats_AttachUGC),    // 32 AttachLeaderboardUGC
+        w32arity::hpFn(&Q0),                 // 33 GetNumberOfCurrentPlayers
+        w32arity::hpFn(&Q0),                 // 34 RequestGlobalAchievementPercentages
+        w32arity::hpFn(&Stats_MostAchieved),     // 35
+        w32arity::hpFn(&Stats_NextMostAchieved), // 36
+        w32arity::hpFn(&Z2),                 // 37 GetAchievementAchievedPercent
+        w32arity::hpFn(&Q1),                 // 38 RequestGlobalStats
+        w32arity::hpFn(&Z2),                 // 39 GetGlobalStat(double*)
+        w32arity::hpFn(&Z2),                 // 40 GetGlobalStat(int64*)
+        w32arity::hpFn(&Z3),                 // 41 GetGlobalStatHistory(double*)
+        w32arity::hpFn(&Z3),                 // 42 GetGlobalStatHistory(int64*)
     }};
 }
 Iface makeRemoteStorage() {
@@ -561,9 +704,70 @@ u32 Init() {
     return 1;
 }
 void NoArgs() {}
+void RunCallbacks() {
+    std::vector<PendingApiCall> ready;
+    {
+        std::lock_guard<std::mutex> lk(g_callMutex);
+        for (auto& c : g_apiCalls) {
+            if (!c.dispatched && c.callbackObj != 0) {
+                c.dispatched = true;
+                ready.push_back(c);
+            }
+        }
+    }
+    if (ready.empty()) return;
+    const uint32_t tramp = getThisCallTrampoline();
+    if (tramp == 0) return;
+    // Buffer temporal en memoria < 4 GB para pasar pvParam al invitado.
+    static uint8_t* s_paramBuf = nullptr;
+    static std::once_flag bufOnce;
+    std::call_once(bufOnce, [] {
+        void* p = lowmem::mmapBelow4G(4096);
+        if (p != MAP_FAILED) s_paramBuf = static_cast<uint8_t*>(p);
+    });
+    if (s_paramBuf == nullptr) return;
+    for (const auto& c : ready) {
+        const auto cbObj = c.callbackObj;
+        const auto vtbl = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(cbObj));
+        if (vtbl == 0) continue;
+        const auto runFn = *reinterpret_cast<const uint32_t*>(static_cast<uintptr_t>(vtbl + 4));
+        if (runFn == 0) continue;
+        const size_t n = std::min<size_t>(c.payload.size(), 4096);
+        if (n > 0) std::memcpy(s_paramBuf, c.payload.data(), n);
+        const uint32_t pvParam = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(s_paramBuf));
+        const uint64_t h = static_cast<uint64_t>(c.handle);
+        const uint64_t args[6] = {
+            runFn,
+            cbObj,
+            pvParam,
+            c.bIOFailure ? 1ull : 0ull,
+            static_cast<uint32_t>(h & 0xFFFFFFFFull),
+            static_cast<uint32_t>(h >> 32),
+        };
+        sehimpl::callGuest(tramp, args, 6);
+    }
+}
 void Cb2(u32, u32) {}             // RegisterCallback(CCallbackBase*, int)
 void Cb1(u32) {}                  // UnregisterCallback(CCallbackBase*)
-void CbRes(u32, i64) {}           // (Un)RegisterCallResult(CCallbackBase*, SteamAPICall_t)
+void CbRegRes(u32 pCallback, i64 hCall) {
+    if (pCallback == 0 || hCall == 0) return;
+    std::lock_guard<std::mutex> lk(g_callMutex);
+    for (auto& c : g_apiCalls) {
+        if (c.handle == hCall) {
+            c.callbackObj = pCallback;
+            return;
+        }
+    }
+}
+void CbUnregRes(u32 pCallback, i64 hCall) {
+    std::lock_guard<std::mutex> lk(g_callMutex);
+    for (auto& c : g_apiCalls) {
+        if (c.handle == hCall || (pCallback != 0 && c.callbackObj == pCallback)) {
+            c.callbackObj = 0;
+            c.dispatched = true;
+        }
+    }
+}
 u32 GsInit(u32, u32, u32, u32, u32, u32) { return 0; }  // SteamGameServer_Init: sin servidor
 i64 GsSteamId() { return 0; }
 u32 Apps() { return build<0>(&makeApps); }
@@ -583,12 +787,12 @@ void* resolve(const std::string& name, const std::string& saveDir) {
         {"SteamAPI_Init", w32arity::hpFn(&Init)},
         {"SteamAPI_InitSafe", w32arity::hpFn(&Init)},
         {"SteamAPI_Shutdown", w32arity::hpFn(&NoArgs)},
-        {"SteamAPI_RunCallbacks", w32arity::hpFn(&NoArgs)},
+        {"SteamAPI_RunCallbacks", w32arity::hpFn(&RunCallbacks)},
         {"SteamAPI_RestartAppIfNecessary", w32arity::hpFn(&Z1)},
         {"SteamAPI_RegisterCallback", w32arity::hpFn(&Cb2)},
         {"SteamAPI_UnregisterCallback", w32arity::hpFn(&Cb1)},
-        {"SteamAPI_RegisterCallResult", w32arity::hpFn(&CbRes)},
-        {"SteamAPI_UnregisterCallResult", w32arity::hpFn(&CbRes)},
+        {"SteamAPI_RegisterCallResult", w32arity::hpFn(&CbRegRes)},
+        {"SteamAPI_UnregisterCallResult", w32arity::hpFn(&CbUnregRes)},
         {"SteamApps", w32arity::hpFn(&Apps)},
         {"SteamUser", w32arity::hpFn(&User)},
         {"SteamFriends", w32arity::hpFn(&Friends)},

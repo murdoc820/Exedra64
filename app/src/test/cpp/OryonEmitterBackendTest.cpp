@@ -24,6 +24,7 @@
 #include <cinttypes>
 #include <cstdint>
 #include <cstdio>
+#include <cmath>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -808,6 +809,7 @@ void testSseScalarLanes() {
         };
         add("minpd", {0x66, 0x0F, 0x5D, 0xC1}, AD, BD, 0, pd(2.5, 4.0));    // {10,77} vs {2.5,4}
         add("maxpd", {0x66, 0x0F, 0x5F, 0xC1}, AD, BD, 0, pd(10.0, 77.0));
+        add("addsubpd", {0x66, 0x0F, 0xD0, 0xC1}, AD, BD, 0, pd(10.0 - 2.5, 77.0 + 4.0));
     }
 
     // Empaquetadas: resultado esperado calculado en C sobre los mismos datos.
@@ -853,6 +855,8 @@ void testSseScalarLanes() {
         add("movsldup", {0xF3, 0x0F, 0x12, 0xC1}, PA, PB, 0, {fl(PB[0]), fl(PB[0]), fl(PB[2]), fl(PB[2])});
         add("haddps", {0xF2, 0x0F, 0x7C, 0xC1}, PA, PB, 0,
             {fl(PA[0] + PA[1]), fl(PA[2] + PA[3]), fl(PB[0] + PB[1]), fl(PB[2] + PB[3])});
+        add("addsubps", {0xF2, 0x0F, 0xD0, 0xC1}, PA, PB, 0,
+            {fl(PA[0] - PB[0]), fl(PA[1] + PB[1]), fl(PA[2] - PB[2]), fl(PA[3] + PB[3])});
         add("blendps 0x5", {0x66, 0x0F, 0x3A, 0x0C, 0xC1, 0x05}, PA, PB, 0, {fl(PB[0]), fl(PA[1]), fl(PB[2]), fl(PA[3])});
         add("insertps 0x90", {0x66, 0x0F, 0x3A, 0x21, 0xC1, 0x90}, PA, PB, 0, {fl(PA[0]), fl(PB[2]), fl(PA[2]), fl(PA[3])});
         add("dpps 0xF1", {0x66, 0x0F, 0x3A, 0x40, 0xC1, 0xF1}, PA, PB, 0,
@@ -5400,6 +5404,185 @@ void testX87NativeExtended() {
     CHECK_EQ(runFxam(false, std::numeric_limits<double>::quiet_NaN()), 0x0100u); // NaN -> C0
 }
 
+// Constantes FLDxx, FSCALE nativo, F2XM1 y la secuencia exp() de la CRT de MSVC.
+void testX87ExpSequence() {
+    CHECK(configureBackend(false));
+    struct alignas(16) Buf {
+        double d0;
+        double d1;
+        double d2;
+        double d3;
+    } buf{};
+
+    const auto relErr = [](double a, double b) { return std::fabs(a - b) / std::fabs(b); };
+    const auto bitsOf = [](double v) { uint64_t u; std::memcpy(&u, &v, 8); return u; };
+
+    // FLDxx: cada constante bit a bit
+    const struct { uint8_t op; double v; } consts[] = {
+        {0xE9, 3.321928094887362}, {0xEA, 1.4426950408889634}, {0xEB, 3.141592653589793},
+        {0xEC, 0.3010299956639812}, {0xED, 0.6931471805599453}};
+    for (const auto& k : consts) {
+        Bytes c;
+        movRegImm64(c, 0, reinterpret_cast<uintptr_t>(&buf));
+        append(c, {0xDB, 0xE3});        // fninit
+        append(c, {0xD9, k.op});        // fldXX
+        append(c, {0xDD, 0x18});        // fstp qword [rax]
+        append(c, {0xC3});
+        runCode(c);
+        CHECK_EQ(bitsOf(buf.d0), bitsOf(k.v));
+    }
+
+    // FSCALE: ST0 = d0 * 2^trunc(d1); ST1 (d1) no cambia. Resultado en d2, ST1 en d3.
+    const auto runScale = [&](double x, double n) {
+        buf.d0 = x;
+        buf.d1 = n;
+        Bytes c;
+        movRegImm64(c, 0, reinterpret_cast<uintptr_t>(&buf));
+        append(c, {0xDB, 0xE3});              // fninit
+        append(c, {0xDD, 0x40, 0x08});        // fld qword [rax+8] (n) -> ST1
+        append(c, {0xDD, 0x00});              // fld qword [rax] (x) -> ST0
+        append(c, {0xD9, 0xFD});              // fscale
+        append(c, {0xDD, 0x58, 0x10});        // fstp qword [rax+16] (d2 = resultado)
+        append(c, {0xDD, 0x58, 0x18});        // fstp qword [rax+24] (d3 = ST1)
+        append(c, {0xC3});
+        runCode(c);
+    };
+    runScale(3.0, 4.0);
+    CHECK_EQ(buf.d2 == 48.0, 1u);
+    CHECK_EQ(buf.d3 == 4.0, 1u);
+    runScale(1.5, -2.7);
+    CHECK_EQ(buf.d2 == 0.375, 1u);
+    CHECK_EQ(buf.d3 == -2.7, 1u);
+    runScale(1.0, 1023.0);
+    CHECK_EQ(buf.d2 == std::ldexp(1.0, 1023), 1u);
+    runScale(1.0, -1022.0);
+    CHECK_EQ(buf.d2 == std::ldexp(1.0, -1022), 1u);
+    runScale(1.0, 1e30);  // satura a +inf
+    CHECK_EQ(std::isinf(buf.d2) ? 1u : 0u, 1u);
+
+    // F2XM1
+    const auto runF2xm1 = [&](double x) {
+        buf.d0 = x;
+        Bytes c;
+        movRegImm64(c, 0, reinterpret_cast<uintptr_t>(&buf));
+        append(c, {0xDB, 0xE3});              // fninit
+        append(c, {0xDD, 0x00});              // fld qword [rax]
+        append(c, {0xD9, 0xF0});              // f2xm1
+        append(c, {0xDD, 0x58, 0x10});        // fstp qword [rax+16]
+        append(c, {0xC3});
+        runCode(c);
+        return buf.d2;
+    };
+    CHECK_EQ(relErr(runF2xm1(0.5), std::sqrt(2.0) - 1.0) < 1e-15 ? 1u : 0u, 1u);
+    CHECK_EQ(relErr(runF2xm1(-1.0), -0.5) < 1e-15 ? 1u : 0u, 1u);
+    CHECK_EQ(runF2xm1(0.0) == 0.0 ? 1u : 0u, 1u);
+    // 2^x - 1 cerca de 0: el valor exacto incluye el término (x·ln2)²/2, no solo x·ln2.
+    CHECK_EQ(relErr(runF2xm1(1e-10), std::expm1(1e-10 * 0.6931471805599453)) < 1e-12 ? 1u : 0u, 1u);
+
+    // Secuencia exp() de la CRT: FLD x; FLDL2E; FMULP; FLD ST0; FRNDINT; FSUB ST1,ST0; FXCH; F2XM1;
+    // FLD1; FADDP; FSCALE; FSTP ST1
+    const auto runExp = [&](double x) {
+        buf.d0 = x;
+        Bytes c;
+        movRegImm64(c, 0, reinterpret_cast<uintptr_t>(&buf));
+        append(c, {0xDB, 0xE3});              // fninit
+        append(c, {0xDD, 0x00});              // fld qword [rax]
+        append(c, {0xD9, 0xEA});              // fldl2e
+        append(c, {0xDE, 0xC9});              // fmulp st(1), st
+        append(c, {0xD9, 0xC0});              // fld st(0)
+        append(c, {0xD9, 0xFC});              // frndint
+        append(c, {0xDC, 0xE9});              // fsub st(1), st  -> ST1 = fracción
+        append(c, {0xD9, 0xC9});              // fxch st(1)
+        append(c, {0xD9, 0xF0});              // f2xm1
+        append(c, {0xD9, 0xE8});              // fld1
+        append(c, {0xDE, 0xC1});              // faddp st(1), st
+        append(c, {0xD9, 0xFD});              // fscale
+        append(c, {0xDD, 0xD9});              // fstp st(1)
+        append(c, {0xDD, 0x58, 0x10});        // fstp qword [rax+16]
+        append(c, {0xC3});
+        runCode(c);
+        return buf.d2;
+    };
+    CHECK_EQ(relErr(runExp(2.5), std::exp(2.5)) < 1e-14 ? 1u : 0u, 1u);
+    CHECK_EQ(relErr(runExp(-3.25), std::exp(-3.25)) < 1e-14 ? 1u : 0u, 1u);
+
+    // FPTAN: ST0 = 1.0 exacto, ST1 = tan(x). d2 = ST0, d3 = ST1.
+    const auto runTan = [&](double x) {
+        buf.d0 = x;
+        Bytes c;
+        movRegImm64(c, 0, reinterpret_cast<uintptr_t>(&buf));
+        append(c, {0xDB, 0xE3});              // fninit
+        append(c, {0xDD, 0x00});              // fld qword [rax]
+        append(c, {0xD9, 0xF2});              // fptan
+        append(c, {0xDD, 0x58, 0x10});        // fstp qword [rax+16] (1.0)
+        append(c, {0xDD, 0x58, 0x18});        // fstp qword [rax+24] (tan)
+        append(c, {0xC3});
+        runCode(c);
+    };
+    runTan(0.5);
+    CHECK_EQ(buf.d2 == 1.0 ? 1u : 0u, 1u);
+    CHECK_EQ(relErr(buf.d3, std::tan(0.5)) < 1e-15 ? 1u : 0u, 1u);
+    runTan(-1.2);
+    CHECK_EQ(buf.d2 == 1.0 ? 1u : 0u, 1u);
+    CHECK_EQ(relErr(buf.d3, std::tan(-1.2)) < 1e-15 ? 1u : 0u, 1u);
+
+    // FYL2X / FYL2XP1: ST1 = y*log(...), un solo pop. Centinela 1.0 debajo (fld1) debe quedar en ST0.
+    const auto runYl2x = [&](uint8_t op, double y, double x) {
+        buf.d0 = y;
+        buf.d1 = x;
+        Bytes c;
+        movRegImm64(c, 0, reinterpret_cast<uintptr_t>(&buf));
+        append(c, {0xDB, 0xE3});              // fninit
+        append(c, {0xD9, 0xE8});              // fld1 (centinela)
+        append(c, {0xDD, 0x00});              // fld qword [rax] (y) -> ST1
+        append(c, {0xDD, 0x40, 0x08});        // fld qword [rax+8] (x) -> ST0
+        append(c, {0xD9, op});                // fyl2x / fyl2xp1
+        append(c, {0xDD, 0x58, 0x10});        // fstp qword [rax+16] (resultado)
+        append(c, {0xDD, 0x58, 0x18});        // fstp qword [rax+24] (centinela)
+        append(c, {0xC3});
+        runCode(c);
+    };
+    runYl2x(0xF1, 3.0, 8.0);
+    CHECK_EQ(buf.d2 == 9.0 ? 1u : 0u, 1u);
+    CHECK_EQ(buf.d3 == 1.0 ? 1u : 0u, 1u);
+    runYl2x(0xF1, 1.5, 0.75);
+    CHECK_EQ(relErr(buf.d2, 1.5 * std::log2(0.75)) < 1e-15 ? 1u : 0u, 1u);
+    CHECK_EQ(buf.d3 == 1.0 ? 1u : 0u, 1u);
+    runYl2x(0xF9, 2.0, 1e-12);
+    CHECK_EQ(relErr(buf.d2, 2.0 * std::log1p(1e-12) / 0.6931471805599453094) < 1e-12 ? 1u : 0u, 1u);
+    CHECK_EQ(buf.d3 == 1.0 ? 1u : 0u, 1u);
+
+    // FPREM / FPREM1: d0 = dividendo (ST0), d1 = divisor (ST1). Devuelve SW & 0x4700; d2 = resto, d3 = ST1.
+    // rax se pisa con fnstsw ax, así que la base del buffer va en rcx.
+    const auto runPrem2 = [&](uint8_t op, double a, double b) -> uint32_t {
+        buf.d0 = a;
+        buf.d1 = b;
+        Bytes c;
+        movRegImm64(c, 1, reinterpret_cast<uintptr_t>(&buf));
+        append(c, {0xDB, 0xE3});              // fninit
+        append(c, {0xDD, 0x41, 0x08});        // fld qword [rcx+8] (b) -> ST1
+        append(c, {0xDD, 0x01});              // fld qword [rcx] (a) -> ST0
+        append(c, {0xD9, op});                // fprem / fprem1
+        append(c, {0xDF, 0xE0});              // fnstsw ax
+        append(c, {0xDD, 0x59, 0x10});        // fstp qword [rcx+16] (resto)
+        append(c, {0xDD, 0x59, 0x18});        // fstp qword [rcx+24] (ST1)
+        append(c, {0xC3});
+        return runCode(c) & 0x4700u;
+    };
+    // 10.5 / 3 = 3.5 -> q=3 (011): C1=1, C3=1, C0=0, C2=0
+    CHECK_EQ(runPrem2(0xF8, 10.5, 3.0), 0x4200u);
+    CHECK_EQ(buf.d2 == 1.5 ? 1u : 0u, 1u);
+    CHECK_EQ(buf.d3 == 3.0 ? 1u : 0u, 1u);
+    // -7 / 2 = -3.5 -> q=3 (el signo no entra en Q), resto -1
+    CHECK_EQ(runPrem2(0xF8, -7.0, 2.0), 0x4200u);
+    CHECK_EQ(buf.d2 == -1.0 ? 1u : 0u, 1u);
+    // FPREM1: 10.5/3 = 3.5 -> redondeo a par = 4 (100): C0=1; resto = std::remainder = -1.5
+    CHECK_EQ(runPrem2(0xF5, 10.5, 3.0), 0x0100u);
+    CHECK_EQ(buf.d2 == std::remainder(10.5, 3.0) ? 1u : 0u, 1u);
+    CHECK_EQ(buf.d2 == -1.5 ? 1u : 0u, 1u);
+    CHECK_EQ(buf.d3 == 3.0 ? 1u : 0u, 1u);
+}
+
 static uint32_t fast32DummySum5(uint32_t a, uint32_t b, uint32_t c, uint32_t d, uint32_t e) {
     return a + b * 2 + c * 3 + d * 4 + e * 5;
 }
@@ -5435,6 +5618,74 @@ void testFast32TableIndirect() {
     OryonEmitterBackend::fast32AliasBase.store(oldBase);
     OryonEmitterBackend::fast32Table.store(oldTbl);
     OryonEmitterBackend::fast32Indirect.store(oldInd);
+}
+
+// Definida en OryonEmitterBackend.cpp: función rápida solo para la ruta de 32 bits.
+namespace hyperplay {
+void hpRegisterFastNative32Only(uintptr_t fn, bool blocking);
+}
+
+// Funciones stdcall de 6 y 8 palabras: suma ponderada para comprobar el orden de los argumentos.
+static uint32_t fast32Weighted6(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5) {
+    return a0 + 2 * a1 + 3 * a2 + 4 * a3 + 5 * a4 + 6 * a5;
+}
+static uint32_t fast32Weighted8(uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5,
+                                uint32_t a6, uint32_t a7) {
+    return a0 + 2 * a1 + 3 * a2 + 4 * a3 + 5 * a4 + 6 * a5 + 7 * a6 + 8 * a7;
+}
+
+// call dword ptr [abs] de 32 bits a funciones nativas rápidas con 6 y 8 palabras stdcall (X0..X7 en el JIT).
+// La ranura "IAT" guarda un alias; los proveedores fast32Host/fast32Slots lo traducen como el interceptor.
+void testFast32NativeCallManyArgs() {
+    constexpr uint32_t kAlias6 = 0x7E000010u;
+    constexpr uint32_t kAlias8 = 0x7E000020u;
+    // Página baja para la ranura IAT (la dirección absoluta del CALL es de 32 bits).
+    void* page = MAP_FAILED;
+    for (uintptr_t a = 0x50000000; page == MAP_FAILED && a < 0x58000000; a += 0x10000) {
+        page = mmap(reinterpret_cast<void*>(a), 4096, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    }
+    CHECK(page != MAP_FAILED && reinterpret_cast<uintptr_t>(page) < 0xFFFF0000ull);
+    if (page == MAP_FAILED) return;
+    auto* slots32 = static_cast<uint32_t*>(page);
+    slots32[0] = kAlias6;
+    slots32[1] = kAlias8;
+    const uint32_t slot6 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&slots32[0]));
+    const uint32_t slot8 = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(&slots32[1]));
+
+    OryonEmitterBackend::registerFastNative(reinterpret_cast<uintptr_t>(&fast32Weighted6), false);
+    hyperplay::hpRegisterFastNative32Only(reinterpret_cast<uintptr_t>(&fast32Weighted8), false);
+    auto* oldHost = OryonEmitterBackend::fast32Host.exchange([](uintptr_t a) -> uintptr_t {
+        if (a == kAlias6) return reinterpret_cast<uintptr_t>(&fast32Weighted6);
+        if (a == kAlias8) return reinterpret_cast<uintptr_t>(&fast32Weighted8);
+        return 0;
+    });
+    auto* oldSlots = OryonEmitterBackend::fast32Slots.exchange([](uintptr_t h) -> int {
+        if (h == reinterpret_cast<uintptr_t>(&fast32Weighted6)) return 6;
+        if (h == reinterpret_cast<uintptr_t>(&fast32Weighted8)) return 8;
+        return -1;
+    });
+
+    const auto build = [](uint32_t slot, int n) {
+        Bytes code;
+        append(code, {0x89, 0xE6});  // mov esi, esp (se comprueba la limpieza stdcall de la pila)
+        for (int i = n; i >= 1; --i) append(code, {0x6A, static_cast<uint8_t>(i)});  // push n..1 (arg0 = 1)
+        append(code, {0xFF, 0x15});  // call dword ptr [abs32]
+        for (int i = 0; i < 4; ++i) code.push_back(static_cast<uint8_t>((slot >> (8 * i)) & 0xFF));
+        append(code, {0x39, 0xE6});                          // cmp esi, esp
+        append(code, {0x74, 0x05});                          // je ok
+        append(code, {0xB8, 0xAD, 0xDE, 0x00, 0x00});        // mov eax, 0xDEAD (ESP mal restaurado)
+        append(code, {0xC3});                                // ok: ret (EAX = resultado)
+        return code;
+    };
+
+    CHECK(configureBackend(true));
+    CHECK_EQ(runCode(build(slot6, 6), true), 1 + 2 * 2 + 3 * 3 + 4 * 4 + 5 * 5 + 6 * 6);        // 91
+    CHECK_EQ(runCode(build(slot8, 8), true), 1 + 4 + 9 + 16 + 25 + 36 + 49 + 64);                // 204
+
+    OryonEmitterBackend::fast32Host.store(oldHost);
+    OryonEmitterBackend::fast32Slots.store(oldSlots);
+    munmap(page, 4096);
 }
 
 int main() {
@@ -5652,8 +5903,12 @@ int main() {
     testMonoCrtStrchr();
     std::printf("testX87NativeExtended\n");
     testX87NativeExtended();
+    std::printf("testX87ExpSequence\n");
+    testX87ExpSequence();
     std::printf("testFast32TableIndirect\n");
     testFast32TableIndirect();
+    std::printf("testFast32NativeCallManyArgs\n");
+    testFast32NativeCallManyArgs();
 
     std::printf("\nOryonEmitterBackendTest: %d comprobaciones, %d fallos\n", g_checks, g_failures);
     if (g_failures == 0) {

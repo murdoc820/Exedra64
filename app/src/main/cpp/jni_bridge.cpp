@@ -27,6 +27,7 @@
 #include "gfx/PresentOptions.h"
 #include "gfx/HyperFrameGen.h"
 #include "gfx/D3D11GpuRenderer.h"
+#include "gfx/D3D9GpuRenderer.h"
 #include "cpu/HyperAotCache.h"
 #include "cpu/OryonCpuTranslator.h"
 #include "gfx/DirectVulkanBridge.h"
@@ -412,8 +413,10 @@ HP_JNI(jboolean, nativeIsFrameGenActive)(JNIEnv*, jclass) {
 // Draws D3D11 acumulados en la GPU: los frames negros de carga de Unity solo limpian (0 draws).
 // La pantalla de carga de la app se quita cuando el juego empieza a dibujar de verdad.
 HP_JNI(jlong, nativeDirectDrawCount)(JNIEnv*, jclass) {
-    // Draws de D3D11 + fotogramas presentados por Vulkan (juegos con Vulkan propio: Celeste).
-    return static_cast<jlong>(hyperplay::gpu::Renderer::shared().stats().draws + hyperplay::vkpass::presentCount() +
+    // Draws de D3D11 y D3D9 + fotogramas presentados por Vulkan (juegos con Vulkan propio: Celeste).
+    // Sin D3D9 (DmC) la pantalla de carga solo se quitaba por el tiempo límite de 45 s.
+    return static_cast<jlong>(hyperplay::gpu::Renderer::shared().stats().draws +
+                              hyperplay::gpu9::Renderer::shared().stats().draws + hyperplay::vkpass::presentCount() +
                               hyperplay::guestgl::presentCount());
 }
 

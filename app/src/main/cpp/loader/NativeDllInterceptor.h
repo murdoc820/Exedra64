@@ -462,6 +462,7 @@ public:
     static int32_t win_CancelWaitableTimer(void* hTimer);
     static int32_t win_SetEvent(void* hEvent);
     static int32_t win_ResetEvent(void* hEvent);
+    static int32_t win_PulseEvent(void* hEvent);
     static void* win_CreateSemaphoreA(void* lpSemaphoreAttributes, int32_t lInitialCount, int32_t lMaximumCount, const char* lpName);
     static void* win_CreateSemaphoreW(void* lpSemaphoreAttributes, int32_t lInitialCount, int32_t lMaximumCount, const wchar_t* lpName);
     static void* win_CreateSemaphoreExA(void* lpSemaphoreAttributes, int32_t lInitialCount, int32_t lMaximumCount, const char* lpName, uint32_t dwFlags, uint32_t dwDesiredAccess);

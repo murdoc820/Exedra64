@@ -31,6 +31,7 @@
 #include "PresentOptions.h"
 #include "PresentSpv.h"
 #include "PresentSgsrSpv.h"
+#include "VkPipelineCacheStore.h"
 #include "loader/FramePacing.h"
 #include "loader/Win32DisplayInfo.h"
 
@@ -333,6 +334,8 @@ VkPrimitiveTopology topology(uint32_t prim) {
 constexpr uint32_t kSamplerBindings = 20;  // 2..17 píxel, 18..21 vértice
 constexpr uint32_t kUboSize = 4096 + 512 + 16;
 
+bool asyncEnabled();
+
 class Impl {
 public:
     std::mutex mtx;
@@ -349,6 +352,14 @@ public:
     bool recording = false;
     uint64_t statFenceNs = 0, statPresentNs = 0, statFrameNs = 0, statDrawNs = 0, statWorkerNs = 0;
     uint64_t statPasses = 0, statLoadPasses = 0, statDepthPasses = 0;
+    // Coste de objetos nuevos por ventana de 600 frames (diagnóstico de tirones al cargar zonas):
+    // traducción D3D9 -> SPIR-V, vkCreateShaderModule y vkCreateGraphicsPipelines.
+    uint64_t statXlateNs = 0, statModuleNs = 0, statPipeNs = 0, statNewShaders = 0;
+    static uint64_t monoNs() {
+        timespec ts{};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        return static_cast<uint64_t>(ts.tv_sec) * 1000000000ull + static_cast<uint64_t>(ts.tv_nsec);
+    }
     int64_t lastPresentNs = 0;
     Renderer::Stats stats;
 
@@ -1133,12 +1144,18 @@ public:
         ShaderEntry& e = shaders[skey];
         std::vector<uint32_t> spv;
         std::string err;
-        if (!d3d9sh::translate(tok, n, spv, e.info, err, alphaTest)) {
+        const uint64_t t0 = monoNs();
+        const bool translated = d3d9sh::translate(tok, n, spv, e.info, err, alphaTest);
+        const uint64_t t1 = monoNs();
+        statXlateNs += t1 - t0;
+        ++statNewShaders;
+        if (!translated) {
             e.failed = true;
             LOGW("Shader D3D9 %p no traducido: %s", key, err.c_str());
             return nullptr;
         }
         e.module = makeModule(spv);
+        statModuleNs += monoNs() - t1;
         if (e.module == VK_NULL_HANDLE) {
             e.failed = true;
             LOGW("vkCreateShaderModule falló para %p", key);
@@ -1352,10 +1369,14 @@ public:
         gi.layout = pipeLayout;
         gi.renderPass = rp;
         VkPipeline p = VK_NULL_HANDLE;
-        if (f.vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gi, nullptr, &p) != VK_SUCCESS) {
+        const uint64_t tp0 = monoNs();
+        if (f.vkCreateGraphicsPipelines(ctx.device, gfx::pipecache::get(ctx.device, ctx.getDeviceProcAddr), 1, &gi, nullptr, &p) != VK_SUCCESS) {
             LOGW("vkCreateGraphicsPipelines falló");
             p = VK_NULL_HANDLE;
+        } else {
+            gfx::pipecache::noteCreated(ctx.device);
         }
+        statPipeNs += monoNs() - tp0;
         pipelines[key] = p;
         ++stats.pipelines;
         return p;
@@ -1376,10 +1397,9 @@ public:
                 b.size = st.size;
             }
             if (b.gen != st.generation) {
-                // Subida a mitad de pase: no romper el VkRenderPass (UE3 hace Lock/Unlock de VB/IB
-                // estáticos entre draws). Este draw lee del anillo host-visible; la copia al búfer
-                // device-local se hace en el siguiente bind fuera de pase (b.gen no se actualiza).
-                if (passOpen && st.size <= (4ull << 20)) return ringBuffer(st, buf, off);
+                // Subida a mitad de pase: en modo síncrono evita romper el render pass; en modo asíncrono
+                // siempre subimos a b.buffer para mantener b.gen == st.generation coherente con lastStaticStreamGen.
+                if (passOpen && !asyncEnabled() && st.size <= (4ull << 20)) return ringBuffer(st, buf, off);
                 RingAlloc a = ringAlloc(st.size, 16);
                 if (a.ptr == nullptr) return false;
                 std::memcpy(a.ptr, st.data, st.size);
@@ -1892,7 +1912,9 @@ public:
         gi.pDynamicState = &ds;
         gi.layout = presentLayout;
         gi.renderPass = presentPass;
-        const bool okp = f.vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gi, nullptr, &presentPipeline) == VK_SUCCESS;
+        const VkPipelineCache pcache = gfx::pipecache::get(ctx.device, ctx.getDeviceProcAddr);
+        const bool okp = f.vkCreateGraphicsPipelines(ctx.device, pcache, 1, &gi, nullptr, &presentPipeline) == VK_SUCCESS;
+        if (okp) gfx::pipecache::noteCreated(ctx.device);
         if (okp && sgsrPipeline == VK_NULL_HANDLE) {
             const VkPushConstantRange ranges[2] = {{VK_SHADER_STAGE_VERTEX_BIT, 0, 32},
                                                    {VK_SHADER_STAGE_FRAGMENT_BIT, 32, 32}};
@@ -1906,8 +1928,10 @@ public:
             if (sgm != VK_NULL_HANDLE && f.vkCreatePipelineLayout(ctx.device, &si, nullptr, &sgsrLayout) == VK_SUCCESS) {
                 stages[1].module = sgm;
                 gi.layout = sgsrLayout;
-                if (f.vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gi, nullptr, &sgsrPipeline) != VK_SUCCESS) {
+                if (f.vkCreateGraphicsPipelines(ctx.device, pcache, 1, &gi, nullptr, &sgsrPipeline) != VK_SUCCESS) {
                     sgsrPipeline = VK_NULL_HANDLE;
+                } else {
+                    gfx::pipecache::noteCreated(ctx.device);
                 }
             }
             if (sgm != VK_NULL_HANDLE) f.vkDestroyShaderModule(ctx.device, sgm, nullptr);
@@ -2056,6 +2080,12 @@ public:
                  static_cast<double>(statWorkerNs) / 600000000.0,
                  static_cast<double>(statFenceNs) / 600000000.0,
                  static_cast<double>(statPresentNs) / 600000000.0);
+            if (statNewShaders != 0 || statPipeNs != 0) {
+                LOGI("D3D9 GPU nuevos: shaders=%llu traducción=%.1fms módulos=%.1fms pipelines=%.1fms",
+                     static_cast<unsigned long long>(statNewShaders), static_cast<double>(statXlateNs) / 1e6,
+                     static_cast<double>(statModuleNs) / 1e6, static_cast<double>(statPipeNs) / 1e6);
+            }
+            statXlateNs = statModuleNs = statPipeNs = statNewShaders = 0;
             statFenceNs = statPresentNs = statFrameNs = statDrawNs = statWorkerNs = 0;
             statPasses = statLoadPasses = statDepthPasses = 0;
         }
@@ -2141,12 +2171,26 @@ struct AsyncQueue {
     std::condition_variable spaceCv;
     std::mutex releaseMtx;
     std::vector<const void*> pendingReleases;
+    std::atomic<bool> hasSnapInvalidations{false};
+    std::vector<const void*> pendingSnapInvalidations;
 
     // Estado exclusivo del productor (RenderingThread)
     uint32_t writeCmd = 0;
     uint64_t writeData = 0;
     uint64_t lastVsGen = 0, lastPsGen = 0, lastRsGen = 0, lastSsGen = 0;
-    std::unordered_map<const void*, uint64_t> lastStreamGen;
+    struct StreamSnap {
+        uint64_t gen = 0;
+        const uint8_t* ptr = nullptr;
+        uint64_t writePos = 0;
+    };
+    struct StaticSnap {
+        uint64_t gen = 0;
+        uint32_t size = 0;
+        bool grown = false;
+    };
+    // Estáticos persisten en staticBufs (si no crecen); dinámicos se cachean por frame con límite de anillo.
+    std::unordered_map<const void*, StaticSnap> lastStaticStreamGen;
+    std::unordered_map<const void*, StreamSnap> lastRingStreamSnap;
     std::unordered_map<const void*, uint64_t> lastTexGen;
 
     // Estado exclusivo del consumidor (d3d9-worker)
@@ -2309,42 +2353,83 @@ struct AsyncQueue {
         }
     }
 
-    void snapshotStream(Stream& st) {
-        if (st.data == nullptr || st.size == 0) return;
-        if (st.key != nullptr) {
-            auto it = lastStreamGen.find(st.key);
-            if (it != lastStreamGen.end() && it->second == st.generation) return;
+    void flushSnapInvalidations() {
+        if (!hasSnapInvalidations.load(std::memory_order_acquire)) return;
+        std::vector<const void*> inv;
+        {
+            std::lock_guard<std::mutex> lk(releaseMtx);
+            inv.swap(pendingSnapInvalidations);
+            hasSnapInvalidations.store(false, std::memory_order_release);
         }
-        uint8_t* dst = allocData(st.size);
-        if (dst == nullptr) {
-            sync();
-            return;
+        for (const void* k : inv) {
+            lastStaticStreamGen.erase(k);
+            lastRingStreamSnap.erase(k);
+            lastTexGen.erase(k);
         }
-        std::memcpy(dst, st.data, st.size);
-        st.data = dst;
-        if (st.key != nullptr) lastStreamGen[st.key] = st.generation;
     }
 
-    void snapshotTex(TexRef& t) {
-        if (!t.valid() || t.data == nullptr || t.subresources == 0 || t.subresourceBytes == nullptr) return;
-        auto it = lastTexGen.find(t.key);
-        if (it != lastTexGen.end() && it->second == t.generation) return;
-        const size_t ptrArrayBytes = static_cast<size_t>(t.subresources) * sizeof(uint8_t*);
-        uint8_t* ptrRaw = allocData(ptrArrayBytes);
-        if (ptrRaw == nullptr) {
-            sync();
-            return;
+    uint8_t* allocDataWithSync(size_t sz) {
+        if (uint8_t* p = allocData(sz)) return p;
+        sync();
+        lastRingStreamSnap.clear();
+        return allocData(sz);
+    }
+
+    bool snapshotStream(Stream& st) {
+        if (st.data == nullptr || st.size == 0) return true;
+        flushSnapInvalidations();
+        bool useStaticCache = !st.dynamic && st.key != nullptr;
+        if (useStaticCache) {
+            auto it = lastStaticStreamGen.find(st.key);
+            if (it != lastStaticStreamGen.end()) {
+                if (it->second.grown || st.size > it->second.size) {
+                    it->second.grown = true;
+                    useStaticCache = false;
+                } else if (it->second.gen == st.generation) {
+                    return true;
+                }
+            }
         }
+        if (!useStaticCache && st.key != nullptr) {
+            auto it = lastRingStreamSnap.find(st.key);
+            if (it != lastRingStreamSnap.end() && it->second.gen == st.generation &&
+                (writeData - it->second.writePos) < (kDataCap / 2)) {
+                st.data = it->second.ptr;
+                return true;
+            }
+        }
+        const uint64_t posBefore = writeData;
+        uint8_t* dst = allocDataWithSync(st.size);
+        if (dst == nullptr) return false;
+        std::memcpy(dst, st.data, st.size);
+        st.data = dst;
+        if (st.key != nullptr) {
+            if (useStaticCache) {
+                auto& s = lastStaticStreamGen[st.key];
+                s.gen = st.generation;
+                if (s.size == 0) s.size = st.size;
+            } else {
+                lastRingStreamSnap[st.key] = {st.generation, dst, posBefore};
+            }
+        }
+        return true;
+    }
+
+    bool snapshotTex(TexRef& t) {
+        if (!t.valid() || t.data == nullptr || t.subresources == 0 || t.subresourceBytes == nullptr) return true;
+        flushSnapInvalidations();
+        auto it = lastTexGen.find(t.key);
+        if (it != lastTexGen.end() && it->second == t.generation) return true;
+        const size_t ptrArrayBytes = static_cast<size_t>(t.subresources) * sizeof(uint8_t*);
+        uint8_t* ptrRaw = allocDataWithSync(ptrArrayBytes);
+        if (ptrRaw == nullptr) return false;
         auto** ptrs = reinterpret_cast<const uint8_t**>(ptrRaw);
         for (uint32_t i = 0; i < t.subresources; ++i) {
             const uint8_t* src = t.data[i];
             const uint32_t sz = t.subresourceBytes[i];
             if (src != nullptr && sz > 0) {
-                uint8_t* dst = allocData(sz);
-                if (dst == nullptr) {
-                    sync();
-                    return;
-                }
+                uint8_t* dst = allocDataWithSync(sz);
+                if (dst == nullptr) return false;
                 std::memcpy(dst, src, sz);
                 ptrs[i] = dst;
             } else {
@@ -2354,6 +2439,7 @@ struct AsyncQueue {
         t.data = ptrs;
         t.subresourceBytes = nullptr;
         lastTexGen[t.key] = t.generation;
+        return true;
     }
 
     void bindWorkerState(DrawState& s) const {
@@ -2380,9 +2466,13 @@ struct AsyncQueue {
         c.first = first;
         c.instances = instances;
         c.state = s;
-        for (int k = 0; k < 16; ++k) snapshotStream(c.state.streams[k]);
-        if (indexed) snapshotStream(c.state.indices);
-        for (int k = 0; k < 20; ++k) snapshotTex(c.state.textures[k]);
+        for (int k = 0; k < 16; ++k) {
+            if (!snapshotStream(c.state.streams[k])) { sync(); return false; }
+        }
+        if (indexed && !snapshotStream(c.state.indices)) { sync(); return false; }
+        for (int k = 0; k < 20; ++k) {
+            if (!snapshotTex(c.state.textures[k])) { sync(); return false; }
+        }
         pushCmd(c);
         return true;
     }
@@ -2417,8 +2507,7 @@ struct AsyncQueue {
         c.op = Op::StretchRect;
         c.tex0 = src;
         c.tex1 = dst;
-        snapshotTex(c.tex0);
-        snapshotTex(c.tex1);
+        if (!snapshotTex(c.tex0) || !snapshotTex(c.tex1)) { sync(); return false; }
         if (srcRect != nullptr) {
             c.hasRect0 = true;
             std::memcpy(c.rect0, srcRect, 16);
@@ -2447,6 +2536,7 @@ struct AsyncQueue {
 
     bool enqueuePresent(const TexRef& bb) {
         if (!ensureStarted()) return false;
+        lastRingStreamSnap.clear();
         Cmd c;
         c.op = Op::Present;
         c.tex0 = bb;
@@ -2468,6 +2558,8 @@ struct AsyncQueue {
         if (!ready.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(releaseMtx);
         pendingReleases.push_back(key);
+        pendingSnapInvalidations.push_back(key);
+        hasSnapInvalidations.store(true, std::memory_order_release);
     }
 
     void drainReleases(Impl& i) {
@@ -2615,8 +2707,8 @@ bool Renderer::available() {
 }
 bool Renderer::draw(const DrawState& s, uint32_t primType, uint32_t primCount, bool indexed, int32_t baseVertex, uint32_t first,
                     uint32_t instances) {
-    if (asyncEnabled()) {
-        return asyncQueue().enqueueDraw(s, primType, primCount, indexed, baseVertex, first, instances);
+    if (asyncEnabled() && asyncQueue().enqueueDraw(s, primType, primCount, indexed, baseVertex, first, instances)) {
+        return true;
     }
     Impl& i = impl();
     std::lock_guard<std::mutex> lk(i.mtx);
@@ -2640,7 +2732,7 @@ void Renderer::clear(const DrawState& s, uint32_t rectCount, const int32_t* rect
 }
 bool Renderer::stretchRect(const TexRef& src, const int32_t* srcRect, const TexRef& dst, const int32_t* dstRect,
                            uint32_t filter) {
-    if (asyncEnabled()) return asyncQueue().enqueueStretchRect(src, srcRect, dst, dstRect, filter);
+    if (asyncEnabled() && asyncQueue().enqueueStretchRect(src, srcRect, dst, dstRect, filter)) return true;
     Impl& i = impl();
     std::lock_guard<std::mutex> lk(i.mtx);
     return i.init() && i.stretchRect(src, srcRect, dst, dstRect, filter);

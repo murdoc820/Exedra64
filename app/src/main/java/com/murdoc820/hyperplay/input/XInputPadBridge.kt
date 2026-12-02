@@ -75,10 +75,19 @@ class XInputPadBridge(
             publishSlot(0)
         }
 
-    /** Vibrar el teléfono si el mando no tiene vibrador (o solo hay mando táctil). */
-    @Volatile var phoneRumbleFallback: Boolean = false
+    /**
+     * Interruptor global de vibración (mando y teléfono). Con mando conectado vibra solo el mando;
+     * sin mando, el teléfono.
+     */
+    @Volatile var rumbleEnabled: Boolean = true
+        set(value) {
+            if (field == value) return
+            field = value
+            publishAll()  // republica los flags; publishSlot ignora la llamada si no está abierto
+        }
 
     // ---- Compartido con el hilo de rumble.
+    @Volatile private var padConnected = false
     @Volatile private var slotDevices: Array<IntArray> = Array(PadSlotAllocator.MAX_SLOTS) { IntArray(0) }
     @Volatile private var outputSuspended = false
     private val lastPacked = IntArray(PadSlotAllocator.MAX_SLOTS)
@@ -266,9 +275,15 @@ class XInputPadBridge(
         val pad = allocator.owner(slot)?.let { pads[it] }
         var flags = 0
         if (pad == null && slot == 0 && touchPadEnabled) flags = flags or FLAG_VIRTUAL
-        if (pad?.hasVibrator == true || phoneRumbleFallback) flags = flags or FLAG_RUMBLE
+        // Mando con vibrador, o teléfono (solo slot 0) cuando no hay ningún mando conectado.
+        if (rumbleEnabled && (pad?.hasVibrator == true || (pad == null && slot == 0 && !padConnected))) {
+            flags = flags or FLAG_RUMBLE
+        }
         return flags
     }
+
+    /** true si hay algún mando físico con slot (USB o Bluetooth). */
+    fun anyPadConnected(): Boolean = padConnected
 
     /**
      * Una vuelta del hilo de rumble: latido + rumble nuevo → [RumbleOutput]. Pública para tests.
@@ -283,7 +298,7 @@ class XInputPadBridge(
             memory.heartbeat()
         }
         for (slot in 0 until PadSlotAllocator.MAX_SLOTS) {
-            val packed = if (outputSuspended || !enabled) 0 else memory.readRumble(slot)
+            val packed = if (outputSuspended || !enabled || !rumbleEnabled) 0 else memory.readRumble(slot)
             val last = lastPacked[slot]
             val due = when {
                 packed == last -> packed != 0 && nowMs - lastApplyAt[slot] >= RUMBLE_REFRESH_MS
@@ -337,6 +352,7 @@ class XInputPadBridge(
         slotDevices = Array(PadSlotAllocator.MAX_SLOTS) { slot ->
             allocator.owner(slot)?.let { pads[it] }?.deviceIds?.toIntArray() ?: IntArray(0)
         }
+        padConnected = slotDevices.any { it.isNotEmpty() }
     }
 
     private fun resetStates() {
@@ -402,11 +418,11 @@ class XInputPadBridge(
 
 /**
  * Rumble en los vibradores del mando (`InputDevice.getVibratorManager()`, API 31): con 2 vibradores
- * motor izquierdo/derecho por separado; con 1, el mayor. Si el mando no vibra y
- * [phoneFallback] lo permite, vibra el teléfono. Efectos de un disparo de
+ * motor izquierdo/derecho por separado; con 1, el mayor. El teléfono solo vibra cuando
+ * [phoneAllowed] (= interruptor activado y ningún mando conectado). Efectos de un disparo de
  * [XInputPadBridge.RUMBLE_EFFECT_MS] renovados por el puente mientras dure el rumble.
  */
-class AndroidRumbleOutput(context: Context, private val phoneFallback: () -> Boolean) : RumbleOutput {
+class AndroidRumbleOutput(context: Context, private val phoneAllowed: () -> Boolean) : RumbleOutput {
     private val phone = context.applicationContext.getSystemService(VibratorManager::class.java)?.defaultVibrator
     private val phoneAmps = IntArray(PadSlotAllocator.MAX_SLOTS)
     private var phoneActive = 0
@@ -421,7 +437,7 @@ class AndroidRumbleOutput(context: Context, private val phoneFallback: () -> Boo
             phoneAmps[slot] = 0
             vibratePad(slot, vm, packed)
         } else {
-            val amp = if (phoneFallback()) RumbleMixer.phone(packed, phone?.hasAmplitudeControl() ?: false) else 0
+            val amp = if (phoneAllowed()) RumbleMixer.phone(packed, phone?.hasAmplitudeControl() ?: false) else 0
             phoneAmps[slot] = amp
         }
         updatePhone()

@@ -73,7 +73,7 @@
     <string name="info_supported">Compatibles</string>
     <string name="supported_value">Xbox, PlayStation, GameSir, 8BitDo y HID</string>
     <string name="info_rumble">Vibración</string>
-    <string name="rumble_value">Mando o, si no tiene, el teléfono</string>
+    <string name="rumble_value">Mando si hay uno conectado; si no, el teléfono</string>
     <string name="info_quick_menu">Menú rápido</string>
     <string name="quick_menu_value">L3 + R3 o Select + Start</string>
     <string name="scan_preparing">Preparando escaneo…</string>
@@ -185,8 +185,9 @@
     <string name="set_upscaler">Reescalado</string>
     <string name="set_fsr">Nitidez FSR (CAS)</string>
     <string name="set_overlay">Indicador de rendimiento</string>
-    <string name="set_phone_rumble">Vibrar el teléfono</string>
-    <string name="phone_rumble_hint">Solo si el mando no vibra</string>
+    <string name="set_rumble">Vibración</string>
+    <string name="rumble_on">Activada</string>
+    <string name="rumble_off">Desactivada</string>
     <string name="notice_fps_locked">Tope de FPS bloqueado: desactiva HyperFG para elegirlo</string>
 
     <!-- Opciones de la sesión -->
@@ -207,4 +208,6 @@
     <string name="qr_channel">Juego en Quick Resume</string>
     <string name="qr_text">En memoria: vuelve al instante donde lo dejaste</string>
     <string name="qr_close">Cerrar juego</string>
+
+    <string name="thermal_banner_active">Protección térmica activa · %d FPS</string>
 </resources>

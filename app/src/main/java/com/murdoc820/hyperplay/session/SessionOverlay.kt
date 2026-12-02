@@ -71,7 +71,7 @@ enum class QuickMenuItem {
     RESUME, QUICK_EXIT, FORCE_KILL,
     FPS_CAP, FRAME_GEN, THERMAL,
     UPSCALER, FSR_UPSCALE,
-    OVERLAY, PHONE_RUMBLE;
+    OVERLAY, RUMBLE;
 
     val isAction: Boolean get() = this == RESUME || this == QUICK_EXIT || this == FORCE_KILL
 }
@@ -102,13 +102,14 @@ class SessionUiState {
     var receivedFps by mutableFloatStateOf(0f)
     var fsrUpscale by mutableStateOf(true)
     var notice by mutableStateOf<String?>(null)
+    var thermalBanner by mutableStateOf<String?>(null)
 
     /** HUD de rendimiento (ver PerfOverlay / PerfMonitor). */
     var perfMode by mutableStateOf(PerfOverlayMode.DEFAULT)
     var perf by mutableStateOf(PerfSnapshot.EMPTY)
 
-    /** Vibrar el teléfono si el mando no vibra. */
-    var phoneRumble by mutableStateOf(false)
+    /** Interruptor global de vibración (mando o, sin mando, teléfono). */
+    var rumbleEnabled by mutableStateOf(true)
 
     /** Modo eficiente: tope elegido, protección térmica, escala (al iniciar) y decisión vigente. */
     var fpsCap by mutableStateOf(FpsCapOption.DEFAULT)
@@ -149,6 +150,33 @@ fun SessionOverlay(
         }
         if (state.menuOpen && state.phase != SessionPhase.ENDED) {
             QuickMenu(state, onMenuItem, onConfirmKill, onCloseMenu, onMenuStep)
+        }
+        val thermalMsg = state.thermalBanner
+        if (thermalMsg != null && state.phase == SessionPhase.RUNNING) {
+            LaunchedEffect(thermalMsg) {
+                kotlinx.coroutines.delay(1500L)
+                state.thermalBanner = null
+            }
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 16.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(Color(0xCC0D111C))
+                    .border(1.dp, Color(0x55FFB74D), RoundedCornerShape(999.dp))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                MacStatusDot(Color(0xFFFFB74D))
+                Spacer(Modifier.width(7.dp))
+                Text(
+                    text = thermalMsg,
+                    color = Deck.Text,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
         }
     }
 }
@@ -444,7 +472,7 @@ private fun SettingsPane(
         MacSectionHeader(stringResource(R.string.section_controls))
         MacGroup {
             row(QuickMenuItem.OVERLAY); MacSeparator()
-            row(QuickMenuItem.PHONE_RUMBLE)
+            row(QuickMenuItem.RUMBLE)
         }
     }
 }
@@ -482,10 +510,9 @@ private fun settingFor(state: SessionUiState, item: QuickMenuItem): Setting = wh
     QuickMenuItem.UPSCALER -> Setting(stringResource(R.string.set_upscaler), stringResource(state.upscaler.label))
     QuickMenuItem.FSR_UPSCALE -> Setting(stringResource(R.string.set_fsr), stringResource(if (state.fsrUpscale) R.string.state_on_f else R.string.state_off_f))
     QuickMenuItem.OVERLAY -> Setting(stringResource(R.string.set_overlay), stringResource(state.perfMode.label))
-    QuickMenuItem.PHONE_RUMBLE -> Setting(
-        stringResource(R.string.set_phone_rumble),
-        stringResource(if (state.phoneRumble) R.string.yes else R.string.no),
-        hint = stringResource(R.string.phone_rumble_hint),
+    QuickMenuItem.RUMBLE -> Setting(
+        stringResource(R.string.set_rumble),
+        stringResource(if (state.rumbleEnabled) R.string.rumble_on else R.string.rumble_off),
     )
     else -> Setting(item.name, "")
 }

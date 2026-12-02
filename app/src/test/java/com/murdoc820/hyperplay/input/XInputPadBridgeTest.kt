@@ -160,9 +160,9 @@ class XInputPadBridgeTest {
     fun bridge_touchPadIsSlot0AndPhysicalPadMergesThere() {
         val mem = FakeMemory()
         val b = bridge(mem)
-        // Sin mandos físicos: solo el táctil, conectado en el slot 0 y marcado virtual.
+        // Sin mandos físicos: solo el táctil, conectado en el slot 0, virtual y con rumble (vibra el teléfono).
         assertEquals(true, mem.published[0]?.first)
-        assertEquals(XInputPadBridge.FLAG_VIRTUAL, mem.published[0]?.second)
+        assertEquals(XInputPadBridge.FLAG_VIRTUAL or XInputPadBridge.FLAG_RUMBLE, mem.published[0]?.second)
         assertEquals(false, mem.published[1]?.first)
 
         b.deviceConnected("padA", 7, eagerSlot = true, hasVibrator = true)
@@ -347,6 +347,43 @@ class XInputPadBridgeTest {
         mem.rumble[0] = 0x00010001
         b.pollRumbleOnce(3000)
         assertEquals(Triple(0, emptyList<Int>(), 0x00010001), out.calls.last())
+    }
+
+    @Test
+    fun rumbleFlag_phoneOnlyWithoutPad() {
+        val mem = FakeMemory()
+        val b = bridge(mem)
+        // Sin mando y vibración activada: el slot 0 anuncia rumble (teléfono).
+        assertFalse(b.anyPadConnected())
+        assertEquals(XInputPadBridge.FLAG_RUMBLE, b.flagsForSlot(0) and XInputPadBridge.FLAG_RUMBLE)
+        // Interruptor apagado: sin rumble.
+        b.rumbleEnabled = false
+        assertEquals(0, b.flagsForSlot(0) and XInputPadBridge.FLAG_RUMBLE)
+        b.rumbleEnabled = true
+        // Mando sin vibrador: el teléfono no se usa en ningún slot.
+        b.deviceConnected("padA", 7, eagerSlot = true, hasVibrator = false)
+        assertTrue(b.anyPadConnected())
+        for (slot in 0 until PadSlotAllocator.MAX_SLOTS) {
+            assertEquals(0, b.flagsForSlot(slot) and XInputPadBridge.FLAG_RUMBLE)
+        }
+        // Al desconectarlo vuelve el teléfono.
+        b.deviceDisconnected(7)
+        assertFalse(b.anyPadConnected())
+        assertEquals(XInputPadBridge.FLAG_RUMBLE, b.flagsForSlot(0) and XInputPadBridge.FLAG_RUMBLE)
+    }
+
+    @Test
+    fun pollRumble_switchOffStopsEvenIfGameRumbles() {
+        val mem = FakeMemory()
+        val out = FakeRumble()
+        val b = bridge(mem, out)
+        b.deviceConnected("padA", 7, eagerSlot = true, hasVibrator = true)
+        mem.rumble[0] = 0x7FFF7FFF
+        b.pollRumbleOnce(100)
+        assertEquals(0x7FFF7FFF, out.calls.last().third)
+        b.rumbleEnabled = false
+        b.pollRumbleOnce(101)
+        assertEquals(0, out.calls.last().third)
     }
 
     @Test

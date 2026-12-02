@@ -22,6 +22,7 @@ add_library(hyperplay SHARED
     loader/D3D9Probe32.cpp
     loader/D3D9Device32.cpp
     loader/DirectSound32.cpp
+    loader/XAudio2_32.cpp
     loader/DirectInput32.cpp
     loader/FramePacing.cpp
     cpu/OryonSiliconScheduler.cpp
@@ -37,6 +38,7 @@ add_library(hyperplay SHARED
     gfx/DirectVulkanBridge.cpp
     gfx/GuestSwapchain.cpp
     gfx/GuestOpenGl.cpp
+    gfx/VkPipelineCacheStore.cpp
     audio/DirectAAudioEngine.cpp
     audio/FsbVorbis.cpp
     audio/FmodBank.cpp

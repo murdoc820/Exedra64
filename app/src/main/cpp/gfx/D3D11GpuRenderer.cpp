@@ -22,6 +22,7 @@
 #include "DxbcToSpirv.h"
 #include "PresentSpv.h"
 #include "PresentSgsrSpv.h"
+#include "VkPipelineCacheStore.h"
 #include "PresentOptions.h"
 #include "HyperFrameGen.h"
 #include "loader/FramePacing.h"
@@ -1018,10 +1019,11 @@ public:
         gi.renderPass = renderPass(rtFormat);
         VkPipeline pipe = VK_NULL_HANDLE;
         if (gi.renderPass == VK_NULL_HANDLE ||
-            f.vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gi, nullptr, &pipe) != VK_SUCCESS) {
+            f.vkCreateGraphicsPipelines(ctx.device, gfx::pipecache::get(ctx.device, ctx.getDeviceProcAddr), 1, &gi, nullptr, &pipe) != VK_SUCCESS) {
             LOGW("vkCreateGraphicsPipelines falló (VS %p PS %p)", dc.vs.key, dc.ps.key);
             pipe = VK_NULL_HANDLE;
         } else {
+            gfx::pipecache::noteCreated(ctx.device);
             ++stats.pipelines;
         }
         pipelines[key] = pipe;
@@ -1483,7 +1485,9 @@ public:
         gi.pDynamicState = &ds;
         gi.layout = presentLayout;
         gi.renderPass = presentPass;
-        const bool okp = f.vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gi, nullptr, &presentPipeline) == VK_SUCCESS;
+        const VkPipelineCache pcache = gfx::pipecache::get(ctx.device, ctx.getDeviceProcAddr);
+        const bool okp = f.vkCreateGraphicsPipelines(ctx.device, pcache, 1, &gi, nullptr, &presentPipeline) == VK_SUCCESS;
+        if (okp) gfx::pipecache::noteCreated(ctx.device);
         // SGSR v1: se crea aquí, una vez, junto al pase normal (nunca compilaciones en partida). Si
         // falla, se presenta con el pase bilineal de siempre.
         if (okp && sgsrPipeline == VK_NULL_HANDLE) {
@@ -1499,8 +1503,10 @@ public:
             if (sgm != VK_NULL_HANDLE && f.vkCreatePipelineLayout(ctx.device, &si, nullptr, &sgsrLayout) == VK_SUCCESS) {
                 stages[1].module = sgm;
                 gi.layout = sgsrLayout;
-                if (f.vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &gi, nullptr, &sgsrPipeline) != VK_SUCCESS) {
+                if (f.vkCreateGraphicsPipelines(ctx.device, pcache, 1, &gi, nullptr, &sgsrPipeline) != VK_SUCCESS) {
                     sgsrPipeline = VK_NULL_HANDLE;
+                } else {
+                    gfx::pipecache::noteCreated(ctx.device);
                 }
             }
             if (sgm != VK_NULL_HANDLE) f.vkDestroyShaderModule(ctx.device, sgm, nullptr);

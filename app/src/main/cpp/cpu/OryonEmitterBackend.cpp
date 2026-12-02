@@ -2779,6 +2779,28 @@ bool OryonEmitterBackend::lookupFastNative(uintptr_t fn, bool& blocking) {
     return true;
 }
 
+// Funciones rápidas solo para 32 bits con más de 4 argumentos (PeekMessageW, MultiByteToWideChar...). La ruta rápida
+// de 64 bits solo pasa RCX/RDX/R8/R9 (el 5.º argumento iría por la pila), así que no debe aceptarlas.
+namespace {
+std::unordered_map<uintptr_t, bool> s_fast32OnlyFns;  // protegido por s_fastNativeMutex
+
+bool lookupFastNative64(uintptr_t fn, bool& blocking) {
+    {
+        std::lock_guard<std::mutex> lock(s_fastNativeMutex);
+        if (s_fast32OnlyFns.count(fn) != 0) return false;
+    }
+    return OryonEmitterBackend::lookupFastNative(fn, blocking);
+}
+}  // namespace
+
+// Lo llama el interceptor (declaración externa allí): registra como rápida solo para la ruta de 32 bits.
+void hpRegisterFastNative32Only(uintptr_t fn, bool blocking) {
+    if (fn == 0) return;
+    OryonEmitterBackend::registerFastNative(fn, blocking);
+    std::lock_guard<std::mutex> lock(s_fastNativeMutex);
+    s_fast32OnlyFns[fn] = true;
+}
+
 std::atomic<uintptr_t> OryonEmitterBackend::fast32AliasBase{0};
 std::atomic<uint32_t (*)(CpuContext*, uint32_t, uint32_t)> OryonEmitterBackend::fast32Indirect{nullptr};
 std::atomic<const OryonEmitterBackend::Fast32AliasEntry*> OryonEmitterBackend::fast32Table{nullptr};
@@ -2908,8 +2930,8 @@ std::atomic<uintptr_t (*)(uintptr_t)> OryonEmitterBackend::fast32Host{nullptr};
 std::atomic<int (*)(uintptr_t)> OryonEmitterBackend::fast32Slots{nullptr};
 
 // call [IAT] de 32 bits -> función de la lista rápida (ver emitFastNativeCall). Los argumentos están en la pila
-// invitada ([ESP], [ESP+4]...: aún no hay dirección de retorno), X0..X3 = esas palabras extendidas con ceros; al
-// volver, EAX = W0 y ESP += 4 * slots (stdcall: limpia la función). Equivale a CALL + RET del huésped.
+// invitada ([ESP], [ESP+4]...: aún no hay dirección de retorno), X0..X7 = esas palabras extendidas con ceros; al
+// (hasta 8: X0..X7), al volver, EAX = W0 y ESP += 4 * slots (stdcall: limpia la función). Equivale a CALL + RET del huésped.
 void OryonEmitterBackend::emitFastNativeCall32(uintptr_t fn, bool blocking, uintptr_t nextRip, uint32_t slots) {
     const uint8_t fnKind = blocking ? kJitRelocFastNativeBlocking : kJitRelocFastNative;
     const int32_t simdOffset = static_cast<int32_t>(offsetof(CpuContext, simd));
@@ -2929,7 +2951,8 @@ void OryonEmitterBackend::emitFastNativeCall32(uintptr_t fn, bool blocking, uint
     }
     // Argumentos desde [ESP] (X4 = ESP, ya extendido con ceros). LDR Wn también extiende con ceros.
     emitMovReg(17, 4, true);
-    for (uint8_t i = 0; i < 4; ++i) {
+    // Hasta 8 palabras: X0..X7 (X4..X7 se pisan sin riesgo: el estado invitado ya está en ctx y la base es X17).
+    for (uint8_t i = 0; i < 8; ++i) {
         if (i < slots) emitLdrW(i, 17, static_cast<int32_t>(4 * i));
         else emitMovImm64(i, 0);
     }
@@ -3222,6 +3245,11 @@ void x87Fsin(CpuContext* c) {
     c->x87[c->x87Top & 7u] = std::sin(c->x87[c->x87Top & 7u]);
     c->x87Sw &= static_cast<uint16_t>(~(1u << 10));  // C2 = 0
 }
+// F2XM1: ST0 = 2^ST0 - 1. expm1 conserva la precisión cerca de 0 (rango x87 válido [-1, 1]).
+void x87F2xm1(CpuContext* c) {
+    const uint32_t t = c->x87Top & 7u;
+    c->x87[t] = std::expm1(c->x87[t] * 0.69314718055994530942);
+}
 void x87Fcos(CpuContext* c) {
     c->x87[c->x87Top & 7u] = std::cos(c->x87[c->x87Top & 7u]);
     c->x87Sw &= static_cast<uint16_t>(~(1u << 10));  // C2 = 0
@@ -3233,6 +3261,51 @@ void x87Fpatan(CpuContext* c) {
     c->x87Tag &= static_cast<uint16_t>(~(1u << t0));
     c->x87Top = t1;
 }
+// FPTAN: ST0 = tan(ST0) y push 1.0 (ST0 = 1.0, ST1 = tan). Igual que FSIN/FCOS y que el intérprete,
+// no modela el rango |x| >= 2^63 (el x87 real dejaría C2=1 y la pila intacta): siempre C2 = 0.
+void x87Fptan(CpuContext* c) {
+    const uint32_t t0 = c->x87Top & 7u;
+    const uint32_t tn = (t0 - 1u) & 7u;
+    c->x87[tn] = 1.0;
+    c->x87[t0] = std::tan(c->x87[t0]);
+    c->x87Tag |= static_cast<uint16_t>(1u << tn);
+    c->x87Top = tn;
+    c->x87Sw &= static_cast<uint16_t>(~(1u << 10));  // C2 = 0
+}
+// FYL2X: ST1 = ST1 * log2(ST0); pop.
+void x87Fyl2x(CpuContext* c) {
+    const uint32_t t0 = c->x87Top & 7u;
+    const uint32_t t1 = (t0 + 1u) & 7u;
+    c->x87[t1] = c->x87[t1] * std::log2(c->x87[t0]);
+    c->x87Tag &= static_cast<uint16_t>(~(1u << t0));
+    c->x87Top = t1;
+}
+// FYL2XP1: ST1 = ST1 * log2(ST0 + 1); pop. log1p conserva precisión para |x| pequeño.
+void x87Fyl2xp1(CpuContext* c) {
+    const uint32_t t0 = c->x87Top & 7u;
+    const uint32_t t1 = (t0 + 1u) & 7u;
+    c->x87[t1] = c->x87[t1] * (std::log1p(c->x87[t0]) / 0.69314718055994530942);
+    c->x87Tag &= static_cast<uint16_t>(~(1u << t0));
+    c->x87Top = t1;
+}
+// Común a FPREM/FPREM1: resto completo (C2 = 0) y los 3 bits bajos del cociente en C0 (Q2), C3 (Q1), C1 (Q0).
+// Con divisor 0, dividendo inf o NaN el resultado es NaN y C0..C3 quedan a 0 (como el intérprete).
+void x87PremCommon(CpuContext* c, bool nearest) {
+    const uint32_t t0 = c->x87Top & 7u;
+    const uint32_t t1 = (t0 + 1u) & 7u;
+    const double a = c->x87[t0], b = c->x87[t1];
+    c->x87Sw &= static_cast<uint16_t>(~((1u << 8) | (1u << 9) | (1u << 10) | (1u << 14)));
+    c->x87[t0] = nearest ? std::remainder(a, b) : std::fmod(a, b);
+    if (b != 0.0 && std::isfinite(a) && std::isfinite(b)) {
+        const double qd = nearest ? std::nearbyint(a / b) : std::trunc(a / b);
+        const uint32_t q = static_cast<uint32_t>(std::fmod(std::fabs(qd), 8.0));
+        if (q & 4u) c->x87Sw |= static_cast<uint16_t>(1u << 8);   // C0 = Q2
+        if (q & 2u) c->x87Sw |= static_cast<uint16_t>(1u << 14);  // C3 = Q1
+        if (q & 1u) c->x87Sw |= static_cast<uint16_t>(1u << 9);   // C1 = Q0
+    }
+}
+void x87Fprem(CpuContext* c) { x87PremCommon(c, false); }
+void x87Fprem1(CpuContext* c) { x87PremCommon(c, true); }
 }  // namespace
 
 void OryonEmitterBackend::emitProbeCall(uintptr_t rip) {
@@ -3708,11 +3781,78 @@ bool OryonEmitterBackend::emitX87Native(uint8_t op, uint8_t modrm, bool mem) {
                 emitWord(0x1E61C000u | (30u << 5) | 30u);  // FSQRT D30, D30
                 stD(30, 17, offSt);
                 return true;
+            case 0xE9:  // FLDL2T
+            case 0xEA:  // FLDL2E
+            case 0xEB:  // FLDPI
+            case 0xEC:  // FLDLG2
+            case 0xED: {  // FLDLN2
+                const double k = modrm == 0xE9 ? 3.321928094887362347870319429489
+                                 : modrm == 0xEA ? 1.442695040888963407359924681002
+                                 : modrm == 0xEB ? 3.141592653589793238462643383280
+                                 : modrm == 0xEC ? 0.301029995663981195213738894724
+                                                 : 0.693147180559945309417232121458;
+                uint64_t bits = 0;
+                std::memcpy(&bits, &k, sizeof(bits));
+                emitMovImm64(20, bits);
+                emitWord(0x9E670000u | (20u << 5) | 31u);  // FMOV D31, X20
+                push(31);
+                return true;
+            }
+            case 0xFD: {  // FSCALE: ST0 = ST0 * 2^trunc(ST1), sin llamar a C
+                // n = trunc(ST1) saturado a [-2098, 2098]; n1 y n2 en [-1022, 1023] (n = n1 + n2); cada
+                // 2^ni se construye como bits ((ni + 1023) << 52) (rango normal) y se multiplica en dos pasos.
+                // Exacto para resultados normales; denormal/desbordamiento saturan como la multiplicación IEEE
+                // (en el rango denormal puede haber doble redondeo). Los CMP/CSEL tocan NZCV: se guarda en X23.
+                const auto clampX = [&](uint8_t r, int64_t lo, int64_t hi) {
+                    emitMovImm64(21, static_cast<uint64_t>(lo));
+                    emitWord(0xEB00001Fu | (21u << 16) | (static_cast<uint32_t>(r) << 5));  // CMP Xr, X21
+                    emitWord(0x9A800000u | (static_cast<uint32_t>(r) << 16) | (0xBu << 12) | (21u << 5) | r);  // LT -> lo
+                    emitMovImm64(21, static_cast<uint64_t>(hi));
+                    emitWord(0xEB00001Fu | (21u << 16) | (static_cast<uint32_t>(r) << 5));  // CMP Xr, X21
+                    emitWord(0x9A800000u | (static_cast<uint32_t>(r) << 16) | (0xCu << 12) | (21u << 5) | r);  // GT -> hi
+                };
+                const auto factorD31 = [&](uint8_t r) {  // D31 = 2^r (r en [-1022, 1023]); destruye Xr
+                    emitAddImm(r, r, 1023, true);
+                    emitWord(0xD3400000u | (12u << 16) | (11u << 10) | (static_cast<uint32_t>(r) << 5) | r);  // LSL Xr, #52
+                    emitWord(0x9E670000u | (static_cast<uint32_t>(r) << 5) | 31u);  // FMOV D31, Xr
+                };
+                emitWord(0xD53B4217u);  // MRS X23, NZCV
+                stAddr(16, 1);
+                ldD(31, 16, offSt);
+                emitWord(0x1E65C000u | (31u << 5) | 31u);  // FRINTZ D31, D31
+                emitWord(0x9E780000u | (31u << 5) | 20u);  // FCVTZS X20, D31 (NaN -> 0, satura)
+                clampX(20, -2098, 2098);
+                emitMovReg(22, 20, true);
+                clampX(22, -1022, 1023);                     // X22 = n1
+                emitSubReg(20, 20, 22, false, true);         // X20 = n - n1
+                clampX(20, -1022, 1023);                     // X20 = n2
+                stAddr(17, 0);
+                ldD(30, 17, offSt);
+                factorD31(22);
+                emitWord(0x1E600800u | (31u << 16) | (30u << 5) | 30u);  // FMUL D30, D30, D31
+                factorD31(20);
+                emitWord(0x1E600800u | (31u << 16) | (30u << 5) | 30u);  // FMUL D30, D30, D31
+                stD(30, 17, offSt);
+                emitWord(0xD51B4217u);  // MSR NZCV, X23
+                return true;
+            }
+            case 0xF0:  // F2XM1 directo (helper de C como FSIN/FCOS/FPATAN)
             case 0xFE:  // FSIN directo (sin pasar por el switch de executeX87)
             case 0xFF:  // FCOS directo
+            case 0xF1:  // FYL2X directo
+            case 0xF2:  // FPTAN directo
+            case 0xF5:  // FPREM1 directo
+            case 0xF8:  // FPREM directo
+            case 0xF9:  // FYL2XP1 directo
             case 0xF3: {  // FPATAN directo
-                const uintptr_t fn = modrm == 0xFE ? reinterpret_cast<uintptr_t>(&x87Fsin)
+                const uintptr_t fn = modrm == 0xF0 ? reinterpret_cast<uintptr_t>(&x87F2xm1)
+                                     : modrm == 0xFE ? reinterpret_cast<uintptr_t>(&x87Fsin)
                                      : modrm == 0xFF ? reinterpret_cast<uintptr_t>(&x87Fcos)
+                                     : modrm == 0xF1 ? reinterpret_cast<uintptr_t>(&x87Fyl2x)
+                                     : modrm == 0xF2 ? reinterpret_cast<uintptr_t>(&x87Fptan)
+                                     : modrm == 0xF5 ? reinterpret_cast<uintptr_t>(&x87Fprem1)
+                                     : modrm == 0xF8 ? reinterpret_cast<uintptr_t>(&x87Fprem)
+                                     : modrm == 0xF9 ? reinterpret_cast<uintptr_t>(&x87Fyl2xp1)
                                                      : reinterpret_cast<uintptr_t>(&x87Fpatan);
                 const int32_t simdOffset = static_cast<int32_t>(offsetof(CpuContext, simd));
                 const uint32_t simdCount = mode32_ ? 8u : 16u;
@@ -6147,6 +6287,34 @@ size_t OryonEmitterBackend::decodeAndEmitOne(CodeReader& reader, uintptr_t rip,
                 emitWord((pd ? 0x4EE0D400u : 0x4EA0D400u) | (kXmmScratch3 << 16) | (kXmmScratch2 << 5) |
                          (dst & 0x1Fu));  // FSUB
             }
+            return finish();
+        }
+
+        // --- F2 0F D0 ADDSUBPS / 66 0F D0 ADDSUBPD (SSE3): resta en carriles pares, suma en impares ----
+        // Wwise (DmC) lo usa en su DSP (producto complejo con MOVSLDUP/MOVSHDUP); sin él moría el hilo de audio.
+        if (op2 == 0xD0 && (prefixF2 || prefix66)) {
+            ModRm m;
+            if (!decodeModRm(reader, rexR, rexX, rexB, m)) return fail("ADDSUB truncado");
+            const uint8_t dst = xmmHost(m.reg);
+            uint8_t src = 0;
+            if (m.isMemory) {
+                emitEffectiveAddress(m, nextRip());
+                emitLdrQ(kXmmScratch, 16, 0);
+                src = kXmmScratch;
+            } else {
+                src = xmmHost(m.rm);
+            }
+            const bool pd = prefix66;
+            const uint32_t rmn = ((src & 0x1Fu) << 16) | ((dst & 0x1Fu) << 5);
+            emitWord((pd ? 0x4EE0D400u : 0x4EA0D400u) | rmn | kXmmScratch2);  // FSUB scratch2 = dst - src
+            emitWord((pd ? 0x4E60D400u : 0x4E20D400u) | rmn | kXmmScratch3);  // FADD scratch3 = dst + src
+            if (pd) {
+                emitWord(0x6E000400u | (0x18u << 16) | (0x8u << 11) | (kXmmScratch3 << 5) | kXmmScratch2);  // INS D[1]
+            } else {
+                emitWord(0x6E000400u | (0x0Cu << 16) | (0x4u << 11) | (kXmmScratch3 << 5) | kXmmScratch2);  // INS S[1]
+                emitWord(0x6E000400u | (0x1Cu << 16) | (0xCu << 11) | (kXmmScratch3 << 5) | kXmmScratch2);  // INS S[3]
+            }
+            emitWord(0x4EA01C00u | (kXmmScratch2 << 16) | (kXmmScratch2 << 5) | (dst & 0x1Fu));  // MOV dst, scratch2
             return finish();
         }
 
@@ -10560,7 +10728,7 @@ size_t OryonEmitterBackend::decodeAndEmitOne(CodeReader& reader, uintptr_t rip,
                 iovec local{&target, 8};
                 iovec remote{reinterpret_cast<void*>(slot), 8};
                 if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != 8) target = 0;  // sin SIGSEGV
-                if (target != 0 && lookupFastNative(static_cast<uintptr_t>(target), blocking)) {
+                if (target != 0 && lookupFastNative64(static_cast<uintptr_t>(target), blocking)) {
                     emitFastNativeCall(static_cast<uintptr_t>(target), blocking, nextRip(), false, slot);
                     return finish();  // no termina el bloque: sigue la siguiente instrucción
                 }
@@ -10578,7 +10746,7 @@ size_t OryonEmitterBackend::decodeAndEmitOne(CodeReader& reader, uintptr_t rip,
                 const uintptr_t host = (alias != 0 && hostOf != nullptr) ? hostOf(alias) : 0;
                 bool blocking = false;
                 const int slots = (host != 0 && slotsOf != nullptr) ? slotsOf(host) : -1;
-                if (host != 0 && slots >= 0 && slots <= 4 && lookupFastNative(host, blocking)) {
+                if (host != 0 && slots >= 0 && slots <= 8 && lookupFastNative(host, blocking)) {
                     emitFastNativeCall32(host, blocking, nextRip(), static_cast<uint32_t>(slots));
                     return finish();
                 }
@@ -10587,7 +10755,7 @@ size_t OryonEmitterBackend::decodeAndEmitOne(CodeReader& reader, uintptr_t rip,
             if (!mode32_ && !m.isMemory && movImmSeq_ + 1 == instrSeq_ && movImmReg_ == m.rm &&
                 fastNativeCalls.load(std::memory_order_relaxed)) {
                 bool blocking = false;
-                if (lookupFastNative(static_cast<uintptr_t>(movImmValue_), blocking)) {
+                if (lookupFastNative64(static_cast<uintptr_t>(movImmValue_), blocking)) {
                     emitFastNativeCall(static_cast<uintptr_t>(movImmValue_), blocking, nextRip());
                     return finish();
                 }
@@ -10667,7 +10835,7 @@ size_t OryonEmitterBackend::decodeAndEmitOne(CodeReader& reader, uintptr_t rip,
                 iovec local{&target, 8};
                 iovec remote{reinterpret_cast<void*>(slot), 8};
                 if (process_vm_readv(getpid(), &local, 1, &remote, 1, 0) != 8) target = 0;
-                if (target != 0 && lookupFastNative(static_cast<uintptr_t>(target), blocking)) {
+                if (target != 0 && lookupFastNative64(static_cast<uintptr_t>(target), blocking)) {
                     emitFastNativeCall(static_cast<uintptr_t>(target), blocking, nextRip(), true, slot);
                     isControlFlow = true;
                     return finish();
@@ -11116,7 +11284,7 @@ uint32_t OryonEmitterBackend::aotConfigKey() const noexcept {
     // PSHUFB, CVT(T)PD2DQ, hallados con la prueba diferencial tools/jitdiff_gen.py).
     // 7: shifts/rotates de 32 bits con cuenta 0, OF de SHL/SHR 1, RCL/RCR, INC/DEC e IMUL de 16
     // bits, CBW/CWDE, SHLD/SHRD (prueba diferencial de enteros).
-    constexpr uint32_t kCodegenVersion = 16;  // 16: RAS 32-bit, fastCache CALL r/m32, trace stitching, FSIN/FCOS/FPATAN directos
+    constexpr uint32_t kCodegenVersion = 18;  // 18: x87 nativo FPTAN/FYL2X/FYL2XP1/FPREM/FPREM1 (helpers C); 17: x87 nativo FLDxx/FSCALE/F2XM1; 16: RAS 32-bit, fastCache CALL r/m32, trace stitching, FSIN/FCOS/FPATAN directos
     uint32_t k = 0;
     k |= tsoMemory.load(std::memory_order_relaxed) ? 1u : 0u;
     k |= chainBlocks.load(std::memory_order_relaxed) ? 2u : 0u;
