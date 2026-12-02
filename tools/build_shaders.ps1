@@ -2,7 +2,11 @@
 # cabeceras C++ con el SPIR-V embebido (mismo formato que gfx/PresentSpv.h).
 # Uso: powershell -File tools/build_shaders.ps1
 $ErrorActionPreference = "Stop"
-$tools = "C:\Users\Murdoc\AppData\Local\Android\Sdk\ndk\28.2.13676358\shader-tools\windows-x86_64"
+# SDK: ANDROID_HOME, ANDROID_SDK_ROOT o la ruta por defecto de Android Studio; NDK 28.2 si existe, si no el más nuevo.
+$sdk = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK_ROOT) { $env:ANDROID_SDK_ROOT } else { Join-Path $env:LOCALAPPDATA "Android\Sdk" }
+$ndk = Join-Path $sdk "ndk\28.2.13676358"
+if (-not (Test-Path $ndk)) { $ndk = (Get-ChildItem (Join-Path $sdk "ndk") -Directory | Sort-Object { [version]($_.Name -replace '[^0-9.].*$', '') } -Descending | Select-Object -First 1).FullName }
+$tools = Join-Path $ndk "shader-tools\windows-x86_64"
 $glslc = Join-Path $tools "glslc.exe"
 $val = Join-Path $tools "spirv-val.exe"
 $gfx = Join-Path $PSScriptRoot "..\app\src\main\cpp\gfx"

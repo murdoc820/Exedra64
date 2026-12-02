@@ -39,6 +39,34 @@ Repository secrets (Settings → Secrets and variables → Actions):
 4. On phones, Exedra64 detects it (on launch, at most every 6 h, or with
    **Settings → Check for updates**), downloads it, checks the SHA-256 and installs it on top.
 
+### Manual release from a local machine
+
+Use this when the CI signing secrets do not work. Before tagging, move the `## Unreleased` content of
+`CHANGELOG.md` under `## X.Y.Z`. Then, in PowerShell from the repository root:
+
+1. Build the signed APK (it is signed with `keystore.properties`; `versionCode` = 10000·major +
+   100·minor + patch):
+   ```powershell
+   $env:HP_VERSION_NAME="X.Y.Z"; $env:HP_VERSION_CODE="<10000*major+100*minor+patch>"
+   .\gradlew.bat testDebugUnitTest lintDebug assembleRelease
+   ```
+2. Name the APK and create its checksum (hash in lowercase, two spaces, file name):
+   ```powershell
+   $apk = "Exedra64-vX.Y.Z-Snapdragon8Elite-arm64-v8a.apk"
+   Copy-Item app\build\outputs\apk\release\app-release.apk $apk
+   "$((Get-FileHash $apk -Algorithm SHA256).Hash.ToLower())  $apk" | Set-Content "$apk.sha256" -Encoding ascii
+   ```
+3. Tag and push:
+   ```bash
+   git tag vX.Y.Z
+   git push origin main
+   git push origin vX.Y.Z
+   ```
+4. Create the release with the changelog section as notes (add `--prerelease` for betas):
+   ```bash
+   gh release create vX.Y.Z Exedra64-vX.Y.Z-Snapdragon8Elite-arm64-v8a.apk Exedra64-vX.Y.Z-Snapdragon8Elite-arm64-v8a.apk.sha256 --title "Exedra64 X.Y.Z" --notes-file <file-with-the-changelog-section>
+   ```
+
 ### What an update keeps
 
 It installs over the same package with the same signature: settings, folders, library art,
@@ -84,6 +112,36 @@ Secretos del repositorio (Settings → Secrets and variables → Actions):
    procesador), su `.sha256` y la sección del changelog como notas.
 4. En los teléfonos, Exedra64 lo detecta (al abrirse, como mucho cada 6 h, o con
    **Ajustes → Buscar actualizaciones**), lo descarga, comprueba el SHA-256 e instala por encima.
+
+### Publicar a mano desde el PC
+
+Úsalo cuando los secretos de firma del CI no funcionan. Antes de etiquetar, mueve el contenido de
+`## Unreleased` de `CHANGELOG.md` bajo `## X.Y.Z`. Después, en PowerShell desde la raíz del
+repositorio:
+
+1. Compila el APK firmado (se firma con `keystore.properties`; `versionCode` = 10000·mayor +
+   100·menor + parche):
+   ```powershell
+   $env:HP_VERSION_NAME="X.Y.Z"; $env:HP_VERSION_CODE="<10000*mayor+100*menor+parche>"
+   .\gradlew.bat testDebugUnitTest lintDebug assembleRelease
+   ```
+2. Pon nombre al APK y crea su suma de comprobación (hash en minúsculas, dos espacios, nombre del
+   archivo):
+   ```powershell
+   $apk = "Exedra64-vX.Y.Z-Snapdragon8Elite-arm64-v8a.apk"
+   Copy-Item app\build\outputs\apk\release\app-release.apk $apk
+   "$((Get-FileHash $apk -Algorithm SHA256).Hash.ToLower())  $apk" | Set-Content "$apk.sha256" -Encoding ascii
+   ```
+3. Etiqueta y sube:
+   ```bash
+   git tag vX.Y.Z
+   git push origin main
+   git push origin vX.Y.Z
+   ```
+4. Crea la release con la sección del changelog como notas (añade `--prerelease` para las betas):
+   ```bash
+   gh release create vX.Y.Z Exedra64-vX.Y.Z-Snapdragon8Elite-arm64-v8a.apk Exedra64-vX.Y.Z-Snapdragon8Elite-arm64-v8a.apk.sha256 --title "Exedra64 X.Y.Z" --notes-file <archivo-con-la-seccion-del-changelog>
+   ```
 
 ### Qué conserva una actualización
 

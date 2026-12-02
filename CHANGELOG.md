@@ -8,6 +8,54 @@ sección de la versión etiquetada en las notas de la Release de GitHub.
 
 ## Unreleased
 
+### English
+
+- **Devil May Cry is playable.** The gameplay freeze is fixed: the JIT lacked the SSE3 `ADDSUBPS`/`ADDSUBPD`
+  instructions, so the Wwise audio thread died and the game froze with a short looping sound. `PulseEvent` is now real.
+  Measured on Snapdragon 8 Elite: 60 FPS in Training-mode combat (it was ~30-34). Startup to the title went from 41 s to
+  15 s because Unreal 3 games now start with `-nostartupmovies` (`setprop debug.hyperplay.ue3movies 1` brings the logo
+  videos back). The loading screen now disappears as soon as a Direct3D 9 game draws (it used to wait for the 45 s timeout).
+- **Audio and video in 32-bit games.** Bink videos (loading-screen combo demos, logos) now have sound, because `dsound.dll`
+  is available through `LoadLibrary`. XAudio2 voice callbacks are delivered on a guest thread.
+- **Performance and JIT.** Native x87 `FLDL2E`, `FLDL2T`, `FLDPI`, `FLDLG2`, `FLDLN2`, `FSCALE`, `F2XM1`, `FPTAN`, `FYL2X`,
+  `FYL2XP1`, `FPREM` and `FPREM1` (x87 interpreter fallbacks in DmC dropped from ~417 000 to ~94 per interval) and native
+  SSE3 `ADDSUBPS`/`ADDSUBPD`. 32-bit fast native calls accept up to 8 stdcall arguments, and the hottest Win32 calls
+  (`PeekMessageW`, `lstrlen`, `MultiByteToWideChar`/`WideCharToMultiByte`, `GetTickCount`...) use that path.
+- **Persistent Vulkan pipeline cache.** Each game keeps its pipeline cache in `<game>/_HyperPlaySaves/hypercache/vk_pipelines.bin`
+  (Direct3D 9 and Direct3D 11 renderers). From the second session on, the stutters when a new combo or effect appears are gone.
+- **Vibration.** If a controller is connected (USB or Bluetooth) only the controller vibrates; otherwise the phone vibrates;
+  never both. One switch in the Quick Menu, "Vibration On/Off" (on by default).
+- **Diagnostics.** Hang telemetry (`[Espera]` lines: which object each thread waits for and who signaled it last) and
+  `setprop debug.hyperplay.dumpstacks <n>`.
+- **Known issue: Stardew Valley.** The intro jingle and the title music sound distorted (the MS-ADPCM audio decoded by the
+  game arrives clipped); in-game sounds are mostly fine. Under investigation.
+- **Regression check.** Celeste ~120 FPS (HyperFG), Cuphead ~118, Hollow Knight 120, Silksong 120, Stardew Valley menu ~58-60.
+
+### Español
+
+- **Devil May Cry es jugable.** Corregido el congelado en partida: al JIT le faltaban las instrucciones SSE3 `ADDSUBPS`/`ADDSUBPD`,
+  el hilo de audio de Wwise moría y el juego se congelaba con un sonido corto en bucle. `PulseEvent` ahora es real. Medido en
+  Snapdragon 8 Elite: 60 FPS en combate en modo Entrenamiento (antes ~30-34). El arranque hasta el título pasó de 41 s a 15 s
+  porque los juegos Unreal 3 ahora se inician con `-nostartupmovies` (`setprop debug.hyperplay.ue3movies 1` devuelve los vídeos
+  de logos). La pantalla de carga ahora desaparece en cuanto un juego Direct3D 9 dibuja (antes esperaba al límite de 45 s).
+- **Audio y vídeo en juegos de 32 bits.** Los vídeos Bink (demos de combos en las pantallas de carga, logos) ahora tienen sonido,
+  porque `dsound.dll` está disponible mediante `LoadLibrary`. Los callbacks de voces de XAudio2 se entregan en un hilo del invitado.
+- **Rendimiento y JIT.** Nativas en x87: `FLDL2E`, `FLDL2T`, `FLDPI`, `FLDLG2`, `FLDLN2`, `FSCALE`, `F2XM1`, `FPTAN`, `FYL2X`,
+  `FYL2XP1`, `FPREM` y `FPREM1` (las salidas al intérprete x87 en DmC bajaron de ~417 000 a ~94 por intervalo) y SSE3
+  `ADDSUBPS`/`ADDSUBPD`. Las llamadas nativas rápidas de 32 bits aceptan hasta 8 argumentos stdcall y las llamadas Win32 más
+  frecuentes (`PeekMessageW`, `lstrlen`, `MultiByteToWideChar`/`WideCharToMultiByte`, `GetTickCount`...) usan ese camino.
+- **Caché de pipelines de Vulkan persistente.** Cada juego guarda su caché de pipelines en `<juego>/_HyperPlaySaves/hypercache/vk_pipelines.bin`
+  (renderizadores Direct3D 9 y Direct3D 11). A partir de la segunda sesión desaparecen los tirones cuando aparece un combo o
+  efecto nuevo.
+- **Vibración.** Si hay un mando conectado (USB o Bluetooth) vibra solo el mando; si no, vibra el teléfono; nunca los dos. Un único
+  interruptor en el menú rápido, "Vibración Activada/Desactivada" (activada por defecto).
+- **Diagnóstico.** Telemetría de bloqueos (líneas `[Espera]`: qué objeto espera cada hilo y quién lo señaló por última vez) y
+  `setprop debug.hyperplay.dumpstacks <n>`.
+- **Problema conocido: Stardew Valley.** El jingle de la intro y la música del título suenan distorsionados (el audio MS-ADPCM
+  que decodifica el juego llega recortado); los sonidos dentro del juego suelen estar bien. En investigación.
+- **Comprobación de regresiones.** Celeste ~120 FPS (HyperFG), Cuphead ~118, Hollow Knight 120, Silksong 120, menú de Stardew
+  Valley ~58-60.
+
 ## 1.3.0-beta
 
 ### English
@@ -26,7 +74,7 @@ sección de la versión etiquetada en las notas de la Release de GitHub.
   threads, low (below 4 GB) memory gaps are found from `/proc/self/maps` and small Direct3D 9 allocations share pooled
   blocks (DmC ran out of low memory while loading a level), and a thread exiting no longer deadlocks JIT range updates.
   First speed-ups: per-function cached call data and direct native calls from translated 32-bit code (IAT and COM
-  vtable calls). Still slow (about 4-15 FPS).
+  vtable calls). At this point it was still slow (about 4-15 FPS), before the Direct3D 9 GPU path of this release.
 - **Overlay: FPS colours show playability, not distance to the cap.** Green from 55 FPS, amber from 30, red only below 30
   (with a low cap such as 30 FPS, green near the cap). A game at 90 FPS with a 120 FPS cap is no longer shown in red.
 - **Branding: the game start screen said "HYPERPLAY".** It now shows the Exedra64 name like the rest of the app.
@@ -113,7 +161,7 @@ sección de la versión etiquetada en las notas de la Release de GitHub.
   los hilos de 32 bits, los huecos de memoria por debajo de 4 GB se buscan en `/proc/self/maps` y las reservas pequeñas de
   Direct3D 9 comparten bloques (DmC se quedaba sin memoria baja al cargar un nivel), y un hilo que termina ya no bloquea al
   JIT. Primeras mejoras de velocidad: datos de llamada en caché por función y llamadas nativas directas desde el código
-  traducido de 32 bits (IAT y vtables COM). Aún va lento (unos 4-15 FPS).
+  traducido de 32 bits (IAT y vtables COM). En ese punto aún iba lento (unos 4-15 FPS), antes de la ruta GPU de Direct3D 9 de esta versión.
 - **Overlay: los colores de FPS indican si el juego es jugable, no lo lejos que está del tope.** Verde desde 55 FPS, ámbar
   desde 30 y rojo solo por debajo de 30 (con un tope bajo, como 30 FPS, verde cerca del tope). Un juego a 90 FPS con tope 120
   ya no sale en rojo.

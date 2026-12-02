@@ -14,8 +14,8 @@
 containers. Exedra64 loads the executable in memory, translates x86/x64 code to ARM64 with its
 own JIT, and wires Direct3D, audio and controllers straight to Vulkan, AAudio and Android input.
 
-> Status: **alpha**. Tuned for Snapdragon 8 Elite (Adreno 830). Tested games: Hollow Knight and
-> Cuphead (Unity, Direct3D 11).
+> Status: **beta**. Tuned for Snapdragon 8 Elite (Adreno 830). Tested games: Celeste, Cuphead,
+> Hollow Knight, Hollow Knight: Silksong, Stardew Valley and Devil May Cry.
 
 ### What works today
 
@@ -23,10 +23,10 @@ own JIT, and wires Direct3D, audio and controllers straight to Vulkan, AAudio an
 |---|---|---|
 | Hollow Knight | Unity (Mono), D3D11, x64 | **Playable**: menus, saves, gameplay, benches and physics (geo, bounces) fixed; 60-120 FPS on the GPU path |
 | Cuphead | Unity (Mono), D3D11, x64 | **Playable, in testing**: title, menus, save slots, world map and a run-and-gun level with shooting at ~120 FPS; bosses not verified yet. Real widescreen (more scene at the sides, no stretching), always on |
-| DmC: Devil May Cry | Unreal 3, D3D9, **32-bit** | **Not working yet**: the 32-bit path now loads the game and its DLLs (memory below 4 GB, stdcall/cdecl calls, 32-bit Windows structures) and the .NET Framework from Microsoft; still stops at startup. D3D9 → Vulkan pending |
+| DmC: Devil May Cry | Unreal 3, D3D9, **32-bit** | **Playable**: the 32-bit path runs the game through Direct3D 9 → Vulkan on the GPU. About 15 s to the title screen and 60 FPS in the tested gameplay (Training-mode combat); video and audio work, including the Bink videos |
 | Celeste | XNA → FNA, .NET Framework | **Starts, in testing**: runs on Mono x64 + FNA (Vulkan passed to the phone): title, menus, file select and the prologue at 60 FPS. Exedra64 downloads its .NET runtime (33 MB) the first time. **Audio without FMOD**: Exedra64 plays the game's own sound banks with its native FMOD Studio (effects, interface, ambience and music, with its layers and stereo position; snapshots still in progress, see `tools/managed-runtime`). Options and game progress are saved |
 | Hollow Knight: Silksong | Unity (Mono), D3D12/D3D11, x64 | Starts; first tests only, not verified as playable yet |
-| Stardew Valley | MonoGame, .NET 6, OpenGL | **Starts, in testing**: title, menus, new game and gameplay with controller; clean audio. Not verified yet: saves, HyperFG at 120 and internal resolution |
+| Stardew Valley | MonoGame, .NET 6, OpenGL | **Starts, in testing**: title, menus, new game and gameplay with controller. Known issue: the intro jingle and title music sound distorted (under investigation); in-game sounds are mostly fine. Not verified yet: saves, HyperFG at 120 and internal resolution |
 
 The app itself (library, game page, settings, quick menu, controllers, updates, error reports)
 works and is tested on a RedMagic 10S Pro (Android 15).
@@ -34,15 +34,18 @@ works and is tested on a RedMagic 10S Pro (Android 15).
 ### Features
 
 - **Direct engine** (`libhyperplay.so`): PE32/PE32+ loader, Windows IAT interception (kernel32,
-  ntdll, D3D11/DXGI, XInput, WASAPI, Steam), x86/x64 → ARM64 JIT with an on-disk cache, x87 FPU,
-  SSE up to 4.2 and FMA.
-- **Graphics**: D3D11 → Vulkan on the GPU (DXBC → SPIR-V), SGSR upscaling and CAS sharpening,
-  HyperFG frame generation.
+  ntdll, D3D11/DXGI, XInput, WASAPI, DirectSound and XAudio2 for 32-bit games, Steam), x86/x64 →
+  ARM64 JIT with an on-disk cache, x87 FPU, SSE up to 4.2 and FMA.
+- **Graphics**: D3D11 and D3D9 → Vulkan on the GPU (DXBC / Shader Model 3 → SPIR-V), a persistent
+  Vulkan pipeline cache per game (fewer stutters from the second session on), SGSR upscaling and
+  CAS sharpening, HyperFG frame generation.
 - **Handheld-console UI**: library with official covers and game info, custom loading screen,
   Quick Resume (the game stays paused in memory) and a quick menu. The app follows the system
   language (English and Spanish).
 - **Controllers**: Xbox, PlayStation, GameSir, 8BitDo and generic HID (Bluetooth or USB), with
   automatic mapping, analog triggers and vibration; touch controls appear when you touch the screen.
+  Vibration goes only to the controller when one is connected, otherwise to the phone, never both;
+  one switch in the Quick Menu (on by default).
 - **Thermal protection**, FPS cap (60/90/120) and performance overlay.
 - **Display**: games always fill the screen at its native resolution without distortion. Each
   game's own video options choose resolution, window mode and frame limit; lower resolutions are
@@ -116,8 +119,8 @@ unsent reports and the last 5 game session logs are kept. To report a problem yo
 contenedores. Exedra64 carga el ejecutable en memoria, traduce el código x86/x64 a ARM64 con un
 JIT propio y conecta Direct3D, audio y mandos directamente con Vulkan, AAudio y el mando de Android.
 
-> Estado: **alfa**. Optimizado para Snapdragon 8 Elite (Adreno 830). Juegos probados: Hollow
-> Knight y Cuphead (Unity, Direct3D 11).
+> Estado: **beta**. Optimizado para Snapdragon 8 Elite (Adreno 830). Juegos probados: Celeste,
+> Cuphead, Hollow Knight, Hollow Knight: Silksong, Stardew Valley y Devil May Cry.
 
 ### Qué funciona hoy
 
@@ -125,10 +128,10 @@ JIT propio y conecta Direct3D, audio y mandos directamente con Vulkan, AAudio y 
 |---|---|---|
 | Hollow Knight | Unity (Mono), D3D11, x64 | **Jugable**: menús, partidas, gameplay, bancos y física (geo, rebotes) corregidos; 60-120 FPS por la ruta GPU |
 | Cuphead | Unity (Mono), D3D11, x64 | **Jugable, en pruebas**: título, menús, ranuras de partida, mapa del mundo y un nivel de disparos a ~120 FPS; jefes sin verificar. Panorámica real (más escenario a los lados, sin estirar), siempre activa |
-| DmC: Devil May Cry | Unreal 3, D3D9, **32 bits** | **Aún no funciona**: la ruta de 32 bits ya carga el juego y sus DLL (memoria por debajo de 4 GB, llamadas stdcall/cdecl, estructuras Windows de 32 bits) y el .NET Framework de Microsoft; aún se para al arrancar. Falta D3D9 → Vulkan |
+| DmC: Devil May Cry | Unreal 3, D3D9, **32 bits** | **Jugable**: la ruta de 32 bits ejecuta el juego con Direct3D 9 → Vulkan en la GPU. Unos 15 s hasta la pantalla de título y 60 FPS en el gameplay probado (combate en modo Entrenamiento); vídeo y audio funcionan, también los vídeos Bink |
 | Celeste | XNA → FNA, .NET Framework | **Arranca, en pruebas**: corre en Mono x64 + FNA (Vulkan pasado al teléfono): título, menús, selección de partida y el prólogo a 60 FPS. Exedra64 descarga su runtime .NET (33 MB) la primera vez. **Sonido sin FMOD**: Exedra64 reproduce los bancos de sonido del propio juego con su FMOD Studio nativo (efectos, interfaz, ambientes y música, con sus capas y la posición en estéreo; los snapshots siguen en curso, ver `tools/managed-runtime`). Se guardan las opciones y la partida |
 | Hollow Knight: Silksong | Unity (Mono), D3D12/D3D11, x64 | Arranca; solo primeras pruebas, aún sin verificar que sea jugable |
-| Stardew Valley | MonoGame, .NET 6, OpenGL | **Arranca, en pruebas**: título, menús, partida nueva y juego con mando; sonido limpio. Sin verificar aún: guardado, HyperFG a 120 y resolución interna |
+| Stardew Valley | MonoGame, .NET 6, OpenGL | **Arranca, en pruebas**: título, menús, partida nueva y juego con mando. Problema conocido: el jingle de la intro y la música del título suenan distorsionados (en investigación); los sonidos del juego suelen estar bien. Sin verificar aún: guardado, HyperFG a 120 y resolución interna |
 
 La app en sí (biblioteca, ficha del juego, ajustes, menú rápido, mandos, actualizaciones,
 informes de errores) funciona y está probada en un RedMagic 10S Pro (Android 15).
@@ -136,15 +139,18 @@ informes de errores) funciona y está probada en un RedMagic 10S Pro (Android 15
 ### Características
 
 - **Motor directo** (`libhyperplay.so`): cargador PE32/PE32+, interceptación de la IAT de Windows
-  (kernel32, ntdll, D3D11/DXGI, XInput, WASAPI, Steam), JIT x86/x64 → ARM64 con caché en disco,
-  FPU x87, SSE hasta 4.2 y FMA.
-- **Gráficos**: D3D11 → Vulkan en la GPU (DXBC → SPIR-V), reescalado SGSR y nitidez CAS,
-  generación de fotogramas HyperFG.
+  (kernel32, ntdll, D3D11/DXGI, XInput, WASAPI, DirectSound y XAudio2 para juegos de 32 bits,
+  Steam), JIT x86/x64 → ARM64 con caché en disco, FPU x87, SSE hasta 4.2 y FMA.
+- **Gráficos**: D3D11 y D3D9 → Vulkan en la GPU (DXBC / Shader Model 3 → SPIR-V), caché de
+  pipelines de Vulkan persistente por juego (menos tirones a partir de la segunda sesión),
+  reescalado SGSR y nitidez CAS, generación de fotogramas HyperFG.
 - **Interfaz de consola portátil**: biblioteca con portadas e información oficial de cada juego,
   pantalla de carga propia, Quick Resume (el juego queda en pausa en memoria) y menú rápido. La app
   usa el idioma del sistema (inglés y español).
 - **Mandos**: Xbox, PlayStation, GameSir, 8BitDo y HID genéricos (Bluetooth o USB), con mapeo
   automático, gatillos analógicos y vibración; mando táctil que aparece al tocar la pantalla.
+  La vibración va solo al mando si hay uno conectado y, si no, al teléfono, nunca a los dos; un
+  único interruptor en el menú rápido (activada por defecto).
 - **Protección térmica**, límite de FPS (60/90/120) y overlay de rendimiento.
 - **Pantalla**: los juegos llenan siempre la pantalla a su resolución nativa sin deformarse. Las
   opciones de vídeo de cada juego eligen la resolución, el modo de ventana y el límite de

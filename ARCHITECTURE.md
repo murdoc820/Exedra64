@@ -7,7 +7,7 @@
 > Los identificadores internos conservan el nombre antiguo a propósito para que instalaciones,
 > partidas y actualizaciones sigan funcionando.
 **Target Hardware:** Qualcomm Snapdragon 8 Elite (Oryon 64-bit CPU: 6x Perf @ 3.53GHz + 2x Prime @ 4.32GHz | Adreno 830 GPU)
-**Target OS:** Android 14/15/16 (`arm64-v8a` exclusive, Pure 64-bit Silicon - NO `aarch32` hardware support)
+**Target OS:** Android 12 or later (`minSdk` 31; tested on Android 15) (`arm64-v8a` exclusive, Pure 64-bit Silicon - NO `aarch32` hardware support)
 **Core Philosophy:** ZERO Linux Guest OS, ZERO Ubuntu/Alpine Rootfs, ZERO PRoot/Chroot, ZERO X11/Wayland Servers, ZERO Wine, ZERO Proton, ZERO FEX, ZERO Box64. Pure in-house native execution of portable 32-bit (`x86`) and 64-bit (`x86_64`) Windows `.exe` games directly on Android Bionic via `libhyperplay.so`.
 
 ---
@@ -25,7 +25,7 @@
 
 ### 2. PE Import Address Table (IAT) Hijacking & Native C++ Grafting (`NativeDllInterceptor.cpp`)
 Instead of loading emulated Windows system DLLs or running a Wine container, `NativeDllInterceptor` intercepts the `.exe`'s Import Address Table (IAT) in RAM and replaces function pointers with direct native `aarch64` C++ trampolines compiled inside `libhyperplay.so`:
-- **Direct3D 11 & Direct3D 9:** Intercepts `D3D11CreateDeviceAndSwapChain` and `Direct3DCreate9`. Delivers mock device and swap chain vtables connected directly to `DirectVulkanBridge::presentTestFrame()` at 120Hz.
+- **Direct3D 11 & Direct3D 9:** Intercepts `D3D11CreateDeviceAndSwapChain` and `Direct3DCreate9`. Direct3D 11 devices and swap chains are recorded and drawn on the GPU by `gfx/D3D11GpuRenderer`. For 32-bit games, `Direct3DCreate9` returns a `D3D9Device32` (119 `IDirect3DDevice9` methods and its resources in low memory) whose draws, clears and presents are translated to Vulkan by `gfx/D3D9GpuRenderer` (Shader Model 3 bytecode to SPIR-V). Both renderers keep a persistent Vulkan pipeline cache in `<Game_Folder>/_HyperPlaySaves/hypercache/vk_pipelines.bin`.
 - **Core Win32 APIs:** Intercepts `kernel32.dll` and `ntdll.dll` functions:
   - Memory: `VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `HeapCreate`, `HeapAlloc`, `HeapFree`.
   - Modules: `GetModuleHandleW/A`, `GetProcAddress`, `LoadLibraryW/A`.
@@ -40,7 +40,7 @@ Instead of loading emulated Windows system DLLs or running a Wine container, `Na
 ### 3. In-House JIT Recompiler `x86/x64 -> ARMv9 AArch64` (`OryonCpuTranslator.cpp` & `OryonEmitterBackend.cpp`)
 Exedra64 implements its own native translation engine in C++20 registered by default as the active `CpuTranslationBackend`:
 - **Real x86/x64 Instruction Decoder:** Decodes REX prefixes (`0x40..0x4F`), ModR/M bytes, SIB addressing, displacements, and immediate values.
-- **Instruction Support:** Translates `MOV` (reg-reg, reg-imm64/32, load/store), stack operations (`PUSH`, `POP`), arithmetic/logic (`ADD`, `SUB`, `CMP`, `TEST`, `AND`, `OR`, `XOR`), control flow (`JMP`, `Jcc`, `CALL`, `RET`), and SSE vector moves (`MOVAPS`, `MOVUPS`).
+- **Instruction Support:** Translates `MOV` (reg-reg, reg-imm64/32, load/store), stack operations (`PUSH`, `POP`), arithmetic/logic (`ADD`, `SUB`, `CMP`, `TEST`, `AND`, `OR`, `XOR`), control flow (`JMP`, `Jcc`, `CALL`, `RET`), and SSE vector moves (`MOVAPS`, `MOVUPS`). Also native: the x87 constant and transcendental instructions (`FLDL2E`, `FLDL2T`, `FLDPI`, `FLDLG2`, `FLDLN2`, `FSCALE`, `F2XM1`, `FPTAN`, `FYL2X`, `FYL2XP1`, `FPREM`, `FPREM1`) and SSE3 `ADDSUBPS`/`ADDSUBPD`. 32-bit fast native calls accept up to 8 stdcall arguments.
 - **GPR Mapping to ARMv9:** Maps x86 registers `RAX..R15` directly to AArch64 registers `X0..X15`.
 - **Dedicated Virtual Stack:** Allocates an 8MB virtual stack (`mmap`) with RSP pointing to stack top.
 - **W^X JIT Memory Pool:** Allocates a 64MB executable buffer (`mmap` `PROT_READ|PROT_WRITE` switched to `PROT_READ|PROT_EXEC`) with explicit cache invalidation via `__builtin___clear_cache` for Snapdragon 8 Elite Oryon CPU cores.
@@ -59,6 +59,7 @@ Exedra64 implements its own native translation engine in C++20 registered by def
 ### 5. Direct AAudio, XInput Bridge & Silicon Scheduler (`DirectAAudioEngine.cpp`, `DirectXInputBridge.cpp`, `OryonSiliconScheduler.cpp`)
 - **Direct Audio:** AAudio low-latency stream (`AAUDIO_PERFORMANCE_MODE_LOW_LATENCY`, 48kHz stereo, wait-for-STOPPED safe teardown).
 - **Direct Gamepad (0.0ms):** Shared-memory `XInput` state updated directly by Android `InputDevice` events, read by games in zero cycles.
+- **Rumble routing:** if a controller is connected (USB or Bluetooth) only the controller vibrates; otherwise the phone vibrates; never both. One switch in the Quick Menu (on by default).
 - **Oryon Silicon Scheduler:** Automatically identifies Snapdragon 8 Elite CPU topology via sysfs and pins game execution threads to the 2x Oryon Prime cores (`cpu6`, `cpu7` @ 4.32GHz), paired with Android Dynamic Performance Framework (ADPF / `APerformanceHintSession`).
 
 ---
@@ -74,20 +75,20 @@ Exedra64 implements its own native translation engine in C++20 registered by def
 - **OpenGL (`gfx/GuestOpenGl`):** `opengl32.dll` and WGL over EGL / OpenGL ES 3.2, plus the GDI that SDL needs.
 - **Windows x64 exceptions (`loader/GuestSeh`, `loader/Win64Context`):** `.pdata` and dynamic function tables, vectored handlers, `RtlUnwindEx`, `RtlVirtualUnwind`, `RtlRestoreContext`, as C++, Mono and CoreCLR expect.
 - **.NET (`loader/ManagedHost`, `engine/ManagedRuntime.kt`):** Mono (Unity) and CoreCLR (.NET 6 self-contained games) run as ordinary Windows code on the translator.
-- **Audio (`audio/FmodStudioHost`, `audio/FmodBank`, `audio/FsbVorbis`):** an in-house reader for FMOD Studio banks (events, buses, snapshots) over AAudio. FMOD itself is not included.
+- **Audio (`audio/FmodStudioHost`, `audio/FmodBank`, `audio/FsbVorbis`):** an in-house reader for FMOD Studio banks (events, buses, snapshots) over AAudio. FMOD itself is not included. For 32-bit games, DirectSound 8 (Wwise; Bink through `LoadLibrary` of `dsound.dll`) and XAudio2 (voice callbacks delivered on a guest thread) also play over AAudio.
 - **Frame pacing (`loader/FramePacing`) and FPS cap 60 / 90 / 120** chosen in the quick menu.
 - **App (`LauncherScreen.kt`, `GameSessionActivity.kt`, `session/`):** console-style launcher, quick menu with controller navigation, Quick Resume, performance overlay, error reports (`diag/`) and in-app updates (`update/`).
 
 **Español**
 - **Direct3D 11 en la GPU (`gfx/D3D11GpuRenderer`, `gfx/DxbcToSpirv`, `gfx/SpirvBuilder`, `loader/D3D11ResourceModel`):** las llamadas D3D11 se graban y se dibujan en la Adreno con Vulkan; los shaders DXBC se traducen a SPIR-V. `loader/DxbcVm` y `loader/SoftRaster` son la alternativa por CPU.
-- **Direct3D 9 en la GPU para juegos de 32 bits (`loader/D3D9Device32`, `gfx/D3D9GpuRenderer`, `gfx/D3D9ShaderToSpirv`):** el IDirect3DDevice9 guarda el estado D3D9 y cada draw, clear y present se graba con Vulkan; el bytecode Shader Model 3 se traduce a SPIR-V.
+- **Direct3D 9 en la GPU para juegos de 32 bits (`loader/D3D9Device32`, `gfx/D3D9GpuRenderer`, `gfx/D3D9ShaderToSpirv`):** el IDirect3DDevice9 guarda el estado D3D9 y cada draw, clear y present se graba con Vulkan; el bytecode Shader Model 3 se traduce a SPIR-V. Los renderizadores D3D11 y D3D9 guardan una caché de pipelines de Vulkan por juego en `_HyperPlaySaves/hypercache/vk_pipelines.bin`.
 - **Juegos con Vulkan propio (`loader/VulkanPassthrough`, `gfx/GuestSwapchain`):** el juego dibuja en imágenes virtuales; cada present se copia (o se escala conservando la proporción, con bandas negras) al swapchain real, que siempre tiene el tamaño nativo de la pantalla.
 - **Generación de fotogramas HyperFG (`gfx/HyperFrameGen`):** fotogramas interpolados por movimiento entre los reales (por ejemplo, de 60 a 120 FPS), con protección térmica.
 - **Pantalla (`gfx/PresentOptions`, `loader/Win32DisplayInfo`, `loader/WidescreenPatch`):** los juegos van siempre a la resolución nativa, a pantalla completa y sin deformarse. La resolución, el modo de ventana y el límite de fotogramas se eligen en las opciones de vídeo de cada juego: `EnumDisplaySettings` y `GetDisplayModeList` de DXGI ofrecen una lista de modos reales (720p, 900p, 1080p, fracciones de la pantalla y la nativa).
 - **OpenGL (`gfx/GuestOpenGl`):** `opengl32.dll` y WGL sobre EGL / OpenGL ES 3.2, más el GDI que necesita SDL.
 - **Excepciones de Windows x64 (`loader/GuestSeh`, `loader/Win64Context`):** `.pdata` y tablas dinámicas, manejadores vectoriales, `RtlUnwindEx`, `RtlVirtualUnwind` y `RtlRestoreContext`, como esperan C++, Mono y CoreCLR.
 - **.NET (`loader/ManagedHost`, `engine/ManagedRuntime.kt`):** Mono (Unity) y CoreCLR (juegos .NET 6 autocontenidos) se ejecutan como código Windows normal en el traductor.
-- **Audio (`audio/FmodStudioHost`, `audio/FmodBank`, `audio/FsbVorbis`):** lector propio de bancos de FMOD Studio (eventos, buses, snapshots) sobre AAudio. FMOD no se incluye.
+- **Audio (`audio/FmodStudioHost`, `audio/FmodBank`, `audio/FsbVorbis`):** lector propio de bancos de FMOD Studio (eventos, buses, snapshots) sobre AAudio. FMOD no se incluye. Para juegos de 32 bits, DirectSound 8 (Wwise; Bink mediante `LoadLibrary` de `dsound.dll`) y XAudio2 (los callbacks de voces se entregan en un hilo del invitado) también suenan sobre AAudio.
 - **Ritmo de fotogramas (`loader/FramePacing`) y tope de 60 / 90 / 120 FPS** elegido en el menú rápido.
 - **App (`LauncherScreen.kt`, `GameSessionActivity.kt`, `session/`):** launcher estilo consola, menú rápido con navegación por mando, Quick Resume, overlay de rendimiento, informes de errores (`diag/`) y actualizaciones dentro de la app (`update/`).
 
