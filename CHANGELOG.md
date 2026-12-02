@@ -8,6 +8,8 @@ sección de la versión etiquetada en las notas de la Release de GitHub.
 
 ## Unreleased
 
+## 1.4.0
+
 ### English
 
 - **Devil May Cry is playable.** The gameplay freeze is fixed: the JIT lacked the SSE3 `ADDSUBPS`/`ADDSUBPD`
