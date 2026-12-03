@@ -65,8 +65,17 @@ jobs:
           APK="out/Exedra64-v${{ steps.ver.outputs.name }}-Snapdragon8Elite-arm64-v8a.apk"
           cp app/build/outputs/apk/release/app-release.apk "$APK"
           (cd out && sha256sum "$(basename "$APK")" > "$(basename "$APK").sha256")
-          "$ANDROID_HOME"/build-tools/*/apksigner verify --print-certs "$APK" | head -3
           rm -f "$RUNNER_TEMP/release.jks"
+          # Newest build-tools only (several are installed). The APK must carry the release certificate,
+          # otherwise phones could not update over the installed app.
+          # Solo el build-tools más nuevo. El APK debe llevar el certificado de release; si no, los
+          # teléfonos no podrían actualizar encima de la app instalada.
+          APKSIGNER="$(ls -d "$ANDROID_HOME"/build-tools/*/ | sort -V | tail -1)apksigner"
+          CERTS="$("$APKSIGNER" verify --print-certs "$APK")"
+          echo "$CERTS" | head -3
+          EXPECTED="c812b319a7aa9539dc4ce5d87b23cce5886e95beefb5253425282c02f67c696a"
+          echo "$CERTS" | grep -q "SHA-256 digest: $EXPECTED" \
+            || { echo "The APK is not signed with the release certificate ($EXPECTED)"; exit 1; }
 
       - name: Publicar Release
         env:

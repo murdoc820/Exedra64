@@ -25,6 +25,18 @@ Repository secrets (Settings → Secrets and variables → Actions):
 | `HP_KEY_PASSWORD` | secret | `keyPassword` |
 | `HP_REPORT_URL` | variable | report Worker URL + `/report` (optional) |
 
+To (re)load them from the local files, in Windows PowerShell from the repository root (values are
+never printed). Use `--body`: piping a value (`... | gh secret set`) appends an invisible newline and
+the password stops matching.
+
+```powershell
+$p = Get-Content keystore.properties | Where-Object { $_ -match '=' } | ForEach-Object { $k,$v = $_ -split '=',2; @{ $k.Trim() = $v.Trim() } }; $kp = @{}; $p | ForEach-Object { $kp += $_ }
+gh secret set HP_KEYSTORE_BASE64 --body ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path $kp.storeFile))))
+gh secret set HP_KEYSTORE_PASSWORD --body $kp.storePassword; gh secret set HP_KEY_ALIAS --body $kp.keyAlias; gh secret set HP_KEY_PASSWORD --body $kp.keyPassword
+```
+
+The workflow refuses to publish an APK that is not signed with the release certificate.
+
 ### Each version
 
 1. Update `CHANGELOG.md` (English and Spanish, under `## X.Y.Z`).
@@ -98,6 +110,18 @@ Secretos del repositorio (Settings → Secrets and variables → Actions):
 | `HP_KEY_ALIAS` | secreto | `hyperplay` |
 | `HP_KEY_PASSWORD` | secreto | `keyPassword` |
 | `HP_REPORT_URL` | variable | URL del Worker de informes + `/report` (opcional) |
+
+Para (re)cargarlos desde los archivos locales, en Windows PowerShell desde la raíz del repositorio (los
+valores nunca se muestran). Usa `--body`: pasar el valor con una tubería (`... | gh secret set`) añade
+un salto de línea invisible y la contraseña deja de coincidir.
+
+```powershell
+$p = Get-Content keystore.properties | Where-Object { $_ -match '=' } | ForEach-Object { $k,$v = $_ -split '=',2; @{ $k.Trim() = $v.Trim() } }; $kp = @{}; $p | ForEach-Object { $kp += $_ }
+gh secret set HP_KEYSTORE_BASE64 --body ([Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path $kp.storeFile))))
+gh secret set HP_KEYSTORE_PASSWORD --body $kp.storePassword; gh secret set HP_KEY_ALIAS --body $kp.keyAlias; gh secret set HP_KEY_PASSWORD --body $kp.keyPassword
+```
+
+El workflow se niega a publicar un APK que no esté firmado con el certificado de release.
 
 ### Cada versión
 
